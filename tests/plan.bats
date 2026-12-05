@@ -89,3 +89,31 @@ JS
   detail=$(plan_detail '{"ok":true,"name":"Empty","source":"/tmp/Empty.AppImage","version":"","versionSource":"","existing":false,"sameFile":false,"payloadConflict":false,"warning":"This AppImage has no root desktop entry. Confirm shows the filename."}')
   [ "$detail" = "This AppImage has no root desktop entry. Confirm shows the filename." ]
 }
+
+@test "plan: an occupied destination is refused before confirm" {
+  detail=$(plan_detail '{"ok":true,"name":"Incoming","source":"/tmp/Foo.AppImage","version":"2.0","versionSource":"desktop","existing":false,"sameFile":false,"payloadConflict":true,"target":"/home/u/Applications/Foo.AppImage","warning":""}')
+  [ "$detail" = "That path already exists in Applications and is not this app's current payload." ]
+
+  node --input-type=commonjs - "$REPO_ROOT/Model.js" <<'JS'
+const fs = require("fs")
+const vm = require("vm")
+const src = fs.readFileSync(process.argv[2], "utf8").replace(/^\.pragma library\s*/, "")
+const context = {}
+vm.createContext(context)
+vm.runInContext(src, context)
+const plan = context.planFromInspect({
+  ok: true,
+  name: "Incoming",
+  source: "/tmp/Foo.AppImage",
+  existing: false,
+  sameFile: false,
+  payloadConflict: true
+})
+if (plan.enabled !== false || plan.replace !== false || plan.title !== "Cannot install this file") {
+  throw new Error("conflict plan")
+}
+if (plan.note !== "Rename the file you are installing, or remove the one already there.") {
+  throw new Error("conflict note")
+}
+JS
+}

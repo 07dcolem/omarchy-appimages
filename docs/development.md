@@ -61,8 +61,11 @@ Matches `/usr/share/omarchy/bin`.
   copy into place. The original is removed only after the published path is a
   regular file, not a symlink, and the same size and bytes. Cancel and a
   failed publish leave the original. cleanup may delete the copy. It must not
-  delete the user's file. A file that is already the destination is left in
-  place. `omarchy-appimage-list --unlisted` prints regular, non-symlink
+  delete the user's file. A file already at the destination is replaced only
+  when a launcher for this app names it as the current payload and the install
+  is an update. The same bytes are left in place and the original is kept.
+  Any other occupant is refused, and neither file is removed.
+  `omarchy-appimage-list --unlisted` prints regular, non-symlink
   `*.AppImage` files directly in that directory that none of this plugin's
   launchers name. Launchers live in `~/.local/share/applications/`, icons
   under `~/.local/share/icons/hicolor/` in the size directory matching their

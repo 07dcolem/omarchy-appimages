@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256" role="img" aria-label="AppImages logo"><title>AppImages</title>
+<rect x="2" y="2" width="252" height="252" rx="58" fill="#11141b" stroke="#2a303c" stroke-width="4"/>
+<polygon points="128.0,64.0 183.4,96.0 128,128 72.6,96.0" fill="#fb7185" opacity=".35"/>
+  <polygon points="128.0,64.0 183.4,96.0 183.4,160.0 128.0,192.0 72.6,160.0 72.6,96.0" fill="none" stroke="#fb7185" stroke-width="12" stroke-linejoin="round"/>
+  <path d="M72.6 96.0 L128 128 L183.4 96.0 M128 128 L128.0 192.0" fill="none" stroke="#fb7185" stroke-width="12" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

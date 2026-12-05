@@ -5,6 +5,22 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.1.20 - 2026-12-05
+
+### Fixed
+
+- Hidden was clipped because the card height ignored the new row.
+- A same-basename install no longer overwrites an unlisted file in Applications. When that file differs, install refuses.
+
+### Added
+
+- Logo files. The marketplace preview.png is the logo card.
+
+### Changed
+
+- The README hero is assets/screenshot.png, and the title includes the logo.
+- Plugin version is 0.1.20.
+
 ## 0.1.19 - 2026-12-05
 
 ### Fixed

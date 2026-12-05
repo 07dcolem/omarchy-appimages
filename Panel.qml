@@ -948,6 +948,9 @@ Item {
             id: headerRow
             width: parent.width
             height: Style.space(28)
+            // A Column sizes from implicitHeight. height alone is painted and
+            // then left off the card.
+            implicitHeight: height
 
             Image {
               id: headerIcon
@@ -1489,7 +1492,8 @@ Item {
           Item {
             id: hiddenRow
             width: parent.width
-            height: Style.space(28)
+            implicitHeight: Style.space(28)
+            height: implicitHeight
             visible: root.mode === "list" || root.mode === "hidden"
 
             TextButton {

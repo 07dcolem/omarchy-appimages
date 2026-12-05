@@ -628,10 +628,14 @@ teardown() { harness_teardown; }
   omarchy-appimage-install "$HOME/Downloads/App.AppImage"
 
   make_appimage "$HOME/Downloads/App.AppImage" --name "Same App" --version "2.0"
+  local sum
+  sum=$(sha256sum -- "$HOME/Downloads/App.AppImage" | awk 'NR==1 { print $1 }')
   run omarchy-appimage-install "$HOME/Downloads/App.AppImage" --replace
   [ "$status" -eq 0 ]
-  [ -e "$APPS_DIR/App.AppImage" ]
+  [ ! -e "$HOME/Downloads/App.AppImage" ]
+  [ "$(sha256sum -- "$APPS_DIR/App.AppImage" | awk 'NR==1 { print $1 }')" = "$sum" ]
   [ "$(desktop_key "$DESKTOP_DIR/Same App.desktop" X-AppImage-Version)" = "2.0" ]
+  [ "$(desktop_key "$DESKTOP_DIR/Same App.desktop" X-AppImage-Payload)" = "$APPS_DIR/App.AppImage" ]
 }
 
 @test "install: --replace sweeps an old icon of a different resolution" {
@@ -836,6 +840,136 @@ inspect_json() {
 
   json=$(inspect_json)
   jq -e '.existing == false and .payloadConflict == true and .name == "Different"' <<<"$json"
+}
+
+@test "install: an unlisted file with the same basename and different bytes is left untouched" {
+  make_appimage "$APPS_DIR/Foo.AppImage" --name "Unlisted" --version "1.0"
+  make_appimage "$HOME/Downloads/Foo.AppImage" --name "Incoming" --version "2.0"
+  local occupant source mode
+  occupant=$(sha256sum -- "$APPS_DIR/Foo.AppImage" | awk 'NR==1 { print $1 }')
+  source=$(sha256sum -- "$HOME/Downloads/Foo.AppImage" | awk 'NR==1 { print $1 }')
+  mode=$(stat -c %a -- "$APPS_DIR/Foo.AppImage")
+  [ "$occupant" != "$source" ]
+
+  run omarchy-appimage-install "$HOME/Downloads/Foo.AppImage"
+  [ "$status" -ne 0 ]
+  [[ $output == *"already exists in Applications"* ]]
+  [[ $output == *"not this app's current payload"* ]]
+  [ "$(sha256sum -- "$APPS_DIR/Foo.AppImage" | awk 'NR==1 { print $1 }')" = "$occupant" ]
+  [ "$(stat -c %a -- "$APPS_DIR/Foo.AppImage")" = "$mode" ]
+  [ "$(sha256sum -- "$HOME/Downloads/Foo.AppImage" | awk 'NR==1 { print $1 }')" = "$source" ]
+  [ -z "$(ls -A "$DESKTOP_DIR")" ]
+  [ -z "$(find "$APPS_DIR" -name '.payload.staging.*' -print -quit)" ]
+  # make_appimage leaves a sidecar script beside the fixture. Nothing else may.
+  [ "$(find "$APPS_DIR" -mindepth 1 -maxdepth 1 -printf '%f\n' | sort)" = $'Foo.AppImage\nFoo.AppImage.behaviour' ]
+}
+
+@test "install: --inspect reports an unlisted same-basename file as a payload conflict" {
+  make_appimage "$APPS_DIR/Foo.AppImage" --name "Unlisted" --version "1.0"
+  make_appimage "$HOME/Downloads/Foo.AppImage" --name "Incoming" --version "2.0"
+  local occupant
+  occupant=$(sha256sum -- "$APPS_DIR/Foo.AppImage" | awk 'NR==1 { print $1 }')
+
+  run omarchy-appimage-install --inspect "$HOME/Downloads/Foo.AppImage"
+  [ "$status" -eq 0 ]
+  [ "$(sha256sum -- "$APPS_DIR/Foo.AppImage" | awk 'NR==1 { print $1 }')" = "$occupant" ]
+  [ -e "$HOME/Downloads/Foo.AppImage" ]
+  [ -z "$(ls -A "$DESKTOP_DIR")" ]
+
+  json=$(inspect_json)
+  jq -e --arg target "$APPS_DIR/Foo.AppImage" \
+    '.ok == true and .existing == false and .sameFile == false and .payloadConflict == true and .name == "Incoming" and .target == $target' <<<"$json"
+}
+
+@test "install: identical bytes at an unlisted same basename stay in place" {
+  make_appimage "$APPS_DIR/Foo.AppImage" --name "Foo" --version "1.0"
+  cp -- "$APPS_DIR/Foo.AppImage" "$HOME/Downloads/Foo.AppImage"
+  local inode sum
+  inode=$(stat -c %i -- "$APPS_DIR/Foo.AppImage")
+  sum=$(sha256sum -- "$APPS_DIR/Foo.AppImage" | awk 'NR==1 { print $1 }')
+  [[ ! $HOME/Downloads/Foo.AppImage -ef $APPS_DIR/Foo.AppImage ]]
+
+  run omarchy-appimage-install --inspect "$HOME/Downloads/Foo.AppImage"
+  [ "$status" -eq 0 ]
+  json=$(inspect_json)
+  jq -e --arg target "$APPS_DIR/Foo.AppImage" \
+    '.existing == false and .sameFile == true and .payloadConflict == false and .target == $target' <<<"$json"
+
+  run omarchy-appimage-install "$HOME/Downloads/Foo.AppImage"
+  [ "$status" -eq 0 ]
+  [[ $output == *"Already in place"* ]]
+  [ "$(stat -c %i -- "$APPS_DIR/Foo.AppImage")" = "$inode" ]
+  [ "$(sha256sum -- "$APPS_DIR/Foo.AppImage" | awk 'NR==1 { print $1 }')" = "$sum" ]
+  [ -e "$HOME/Downloads/Foo.AppImage" ]
+  [ "$(sha256sum -- "$HOME/Downloads/Foo.AppImage" | awk 'NR==1 { print $1 }')" = "$sum" ]
+  [ -f "$DESKTOP_DIR/Foo.desktop" ]
+  [ "$(desktop_key "$DESKTOP_DIR/Foo.desktop" X-AppImage-Payload)" = "$APPS_DIR/Foo.AppImage" ]
+  [ -z "$(find "$APPS_DIR" -name '.payload.staging.*' -print -quit)" ]
+}
+
+@test "install: a destination owned by a different launcher is not overwritten" {
+  make_appimage "$HOME/Downloads/Other.AppImage" --name "Other" --version "1.0"
+  omarchy-appimage-install "$HOME/Downloads/Other.AppImage"
+  make_appimage "$HOME/Downloads/Other.AppImage" --name "Different" --version "2.0"
+  local occupant source
+  occupant=$(sha256sum -- "$APPS_DIR/Other.AppImage" | awk 'NR==1 { print $1 }')
+  source=$(sha256sum -- "$HOME/Downloads/Other.AppImage" | awk 'NR==1 { print $1 }')
+
+  run omarchy-appimage-install "$HOME/Downloads/Other.AppImage"
+  [ "$status" -ne 0 ]
+  [[ $output == *"not this app's current payload"* ]]
+  [ "$(sha256sum -- "$APPS_DIR/Other.AppImage" | awk 'NR==1 { print $1 }')" = "$occupant" ]
+  [ "$(sha256sum -- "$HOME/Downloads/Other.AppImage" | awk 'NR==1 { print $1 }')" = "$source" ]
+  [ ! -e "$DESKTOP_DIR/Different.desktop" ]
+  [ "$(desktop_key "$DESKTOP_DIR/Other.desktop" X-AppImage-Version)" = "1.0" ]
+}
+
+@test "install: --replace does not overwrite an unlisted file when the old payload is a different path" {
+  make_appimage "$HOME/Downloads/App-1.0.AppImage" --name "Same App" --version "1.0"
+  omarchy-appimage-install "$HOME/Downloads/App-1.0.AppImage"
+  make_appimage "$APPS_DIR/App-2.0.AppImage" --name "Unlisted" --version "9.0"
+  make_appimage "$HOME/Downloads/App-2.0.AppImage" --name "Same App" --version "2.0"
+  local occupant old source mode
+  occupant=$(sha256sum -- "$APPS_DIR/App-2.0.AppImage" | awk 'NR==1 { print $1 }')
+  old=$(sha256sum -- "$APPS_DIR/App-1.0.AppImage" | awk 'NR==1 { print $1 }')
+  source=$(sha256sum -- "$HOME/Downloads/App-2.0.AppImage" | awk 'NR==1 { print $1 }')
+  mode=$(stat -c %a -- "$APPS_DIR/App-2.0.AppImage")
+
+  run omarchy-appimage-install --replace "$HOME/Downloads/App-2.0.AppImage"
+  [ "$status" -ne 0 ]
+  [[ $output == *"not this app's current payload"* ]]
+  [ "$(sha256sum -- "$APPS_DIR/App-2.0.AppImage" | awk 'NR==1 { print $1 }')" = "$occupant" ]
+  [ "$(stat -c %a -- "$APPS_DIR/App-2.0.AppImage")" = "$mode" ]
+  [ "$(sha256sum -- "$APPS_DIR/App-1.0.AppImage" | awk 'NR==1 { print $1 }')" = "$old" ]
+  [ "$(sha256sum -- "$HOME/Downloads/App-2.0.AppImage" | awk 'NR==1 { print $1 }')" = "$source" ]
+  [ "$(desktop_key "$DESKTOP_DIR/Same App.desktop" X-AppImage-Version)" = "1.0" ]
+  [ "$(desktop_key "$DESKTOP_DIR/Same App.desktop" X-AppImage-Payload)" = "$APPS_DIR/App-1.0.AppImage" ]
+  [ ! -e "$DESKTOP_DIR/Unlisted.desktop" ]
+  [ -z "$(find "$APPS_DIR" -name '.payload.staging.*' -print -quit)" ]
+}
+
+@test "install: a URL whose basename is an unlisted different file is refused" {
+  make_appimage "$APPS_DIR/Bar.AppImage" --name "Sitting" --version "1.0"
+  make_appimage "$TESTROOT/remote-payload" --name "Remote App" --version "2.0"
+  local occupant mode sha
+  occupant=$(sha256sum -- "$APPS_DIR/Bar.AppImage" | awk 'NR==1 { print $1 }')
+  mode=$(stat -c %a -- "$APPS_DIR/Bar.AppImage")
+  sha=$(sha256sum -- "$TESTROOT/remote-payload" | awk 'NR==1 { print $1 }')
+  [ "$occupant" != "$sha" ]
+
+  run env CURL_FIXTURE="$TESTROOT/remote-payload" \
+    omarchy-appimage-install --sha256="$sha" --confirm-exec \
+    "https://example.com/Bar.AppImage"
+  [ "$status" -ne 0 ]
+  [[ $output == *"not this app's current payload"* ]]
+  [ "$(sha256sum -- "$APPS_DIR/Bar.AppImage" | awk 'NR==1 { print $1 }')" = "$occupant" ]
+  [ "$(stat -c %a -- "$APPS_DIR/Bar.AppImage")" = "$mode" ]
+  [ -e "$TESTROOT/remote-payload" ]
+  [ -z "$(ls -A "$DESKTOP_DIR")" ]
+  [ -z "$(find "$APPS_DIR" -name '.download.*' -print -quit)" ]
+  [ -z "$(find "$APPS_DIR" -name '.payload.staging.*' -print -quit)" ]
+  # make_appimage leaves a sidecar script beside the fixture. Nothing else may.
+  [ "$(find "$APPS_DIR" -mindepth 1 -maxdepth 1 -printf '%f\n' | sort)" = $'Bar.AppImage\nBar.AppImage.behaviour' ]
 }
 
 @test "install: --inspect does not mark a non-executable file executable" {
@@ -1176,7 +1310,8 @@ EOF
   mkdir -p "$APPS_DIR/Foo.AppImage"
   run omarchy-appimage-install "$HOME/Downloads/Foo.AppImage"
   [ "$status" -ne 0 ]
-  [[ $output == *"Could not publish"* ]]
+  [[ $output == *"not this app's current payload"* ]]
+  [[ $output != *"Could not publish"* ]]
   [ -e "$HOME/Downloads/Foo.AppImage" ]
   [ "$(sha256sum -- "$HOME/Downloads/Foo.AppImage" | awk 'NR==1 { print $1 }')" = "$before" ]
   [ -d "$APPS_DIR/Foo.AppImage" ]

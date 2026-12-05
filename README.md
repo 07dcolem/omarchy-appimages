@@ -1,10 +1,10 @@
-# AppImages
+# <img src="assets/logo.svg" width="40" height="40" align="top" alt=""> AppImages
 
 [![Built for Omarchy: Plugin](https://raw.githubusercontent.com/tcballard/omarchy-badges/75975e5b5bf75e7ede3764bcd2950046f7abfe2c/badges/v1/omarchy-plugin.svg)](https://github.com/tcballard/omarchy-badges) [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
 AppImages is an [Omarchy](https://omarchy.org/) bar icon and panel. It installs a local AppImage and writes a normal XDG desktop file, so Super+Space finds the app like anything else.
 
-![Confirming an update of Northwind from 1.0 to 2.0](preview.png)
+![Confirming an update of Northwind from 1.0 to 2.0](assets/screenshot.png)
 
 - Drop a file on the bar icon, or use Add. Nothing from the bundle runs until you confirm.
 - A newer build of an app you already installed updates that app.
@@ -67,9 +67,9 @@ Add talks to the file chooser with `/usr/bin/python3` and PyGObject (`python-gob
 - The version comes from `X-AppImage-Version`. When that key is missing, confirm uses a version token from the filename and says it came from the filename. The desktop `Version=` key is not an app version.
 - A bundle with more than one root desktop file uses one that is not hidden, then one whose `Exec` names `AppRun`, then the alphabetical name.
 - If the app is not installed yet, confirm installs it. Install copies the file into `~/Applications` and removes the original only after the published file exists, is a regular file, is not a symlink, and matches the original in size and bytes. Cancel, and a publish that does not finish, leave the original where it was. If the original cannot be removed after that check, the install still finishes and says so.
-- If that app is already installed, confirm offers to update it and names the old and new versions when it has them. A version taken from a filename is labeled. Update replaces the launcher. A different filename removes the previous file. The same filename replaces the file in Applications.
+- If that app is already installed, confirm offers to update it and names the old and new versions when it has them. A version taken from a filename is labeled. Update replaces the launcher. A different filename removes the previous file. The same filename replaces the file in Applications only when that file is this app's current payload.
 - Dropping the file that is already installed leaves it in place.
-- If the destination filename belongs to a different installed app, confirm explains that and does not install it.
+- If that path already exists in Applications and is not this app's current payload, confirm explains that and does not install it.
 - Each row: Open, Unlist, or Remove. Unlist deletes the desktop entry and icon this plugin added and leaves the file in `~/Applications`. A shortcut the application installed itself is a different desktop file and is left alone. Remove deletes the launcher, the icon, and the file. Keep file on that step does the same launcher removal as Unlist.
 - Hidden, at the bottom corner of the panel, lists every regular `*.AppImage` directly in `~/Applications` that this plugin has no launcher for. Those rows are dimmed. Relist opens the same confirm view as a drop. The file is already at its destination, so install leaves it in place and writes the launcher and icon. Back returns to the installed list. When there are none, the panel says so.
 - The switch under file association is off until you turn it on. While it is on, opening the panel hides this plugin's shortcut in the app launcher when another visible desktop file names the same AppImage. The app stays in this list. The file in `~/Applications`, the icon, and the app's own shortcut stay. Turning the switch off shows this plugin's shortcut again.
@@ -93,7 +93,7 @@ PLUGIN=~/.config/omarchy/plugins/07dcolem.appimages
 ```
 
 - `--replace` on install overwrites a launcher that already uses that name. The panel passes it when you confirm an update. A non-interactive CLI install still refuses that name until you pass `--replace`.
-- `--inspect <path>` prints one JSON object. It reads the embedded desktop entry and does not run the file, move it, write a launcher, or mark it executable. The panel uses it to decide whether confirm should install, update, or relist.
+- `--inspect <path>` prints one JSON object. It reads the embedded desktop entry and does not run the file, move it, write a launcher, or mark it executable. The panel uses it to decide whether confirm should install, update, relist, or refuse.
 - `--sha256=<64 lowercase hex>` on a local install checks that digest before the file is copied and again on the copy that is published. `OMARCHY_APPIMAGE_SHA256` is not a pin for a local file. On a URL install, the expected SHA-256 is `--sha256=` or `OMARCHY_APPIMAGE_SHA256`, and it is checked before the bundle is executed. A mismatch deletes the download.
 - `--keep-file` on remove leaves the payload in `~/Applications`. The panel's Unlist button uses it.
 - `--unlisted` on list prints `*.AppImage` files directly in `~/Applications` that none of this plugin's launchers name. A launcher hidden as a duplicate is still a launcher, so that file is not unlisted. Dotfiles, symlinks, and other non-regular names are skipped.
@@ -107,14 +107,14 @@ PLUGIN=~/.config/omarchy/plugins/07dcolem.appimages
 
 Plugin id: `07dcolem.appimages`.
 
-- `~/Applications/<name>.AppImage` is the published file. A local install copies into a private staging name in that directory, then renames the copy. The original is removed only after the published file matches.
+- `~/Applications/<name>.AppImage` is the published file. A local install copies into a private staging name in that directory, then renames the copy. That rename does not replace a file already there unless it is this app's current payload. The original is removed only after the published file matches. The same bytes are left in place.
 - `~/.local/share/applications/<name>.desktop` is the launcher. `Exec` starts with `omarchy-launch-appimage`. The payload path is `X-AppImage-Payload`.
 - Icons go under `~/.local/share/icons/hicolor/`.
 - A confirmed extract uses a cache directory under `~/.cache/omarchy-appimage` and stops after 120 seconds. Closing the panel stops that extract, including a cancel that arrives while it is starting.
 - Settings are the two switches on the panel: file association, and hiding this plugin's shortcut when the app has installed its own. There is no separate settings page.
 - Uninstall of the plugin removes the plugin files and leaves `~/Applications`, the icons, and the launchers on disk.
 
-v0.1.19: install, update, list, open, remove, unlist, and relist. The app list scrolls inside the panel when it is taller than the card. Up and Down keep the selected row on screen, and the switches under the list stay visible. A faint mark at the bottom of the list shows when more apps are below. A confirmed extract stops after 120 seconds, and closing the panel stops the extract and the processes it started, including a cancel that arrives while the extract is starting. Dropping a file on the bar icon opens the panel after the drag ends. Holding a file on the icon highlights it and does not open the panel. After Install the panel stays on the list and does not keep an exclusive keyboard grab. Add uses the desktop portal in a separate process, returns the selected file when that dialog closes, and pins the dialog on Hyprland so it stays in front of a fullscreen window. A panel switch hides this plugin's app-launcher shortcut when the app has installed its own, and the app stays in the list. URL installs are https-only, require a SHA-256, and stop at 500 MiB. The pre-install preview reads metadata in place, without copying or running the AppImage, and without a whole-file size cap. The panel names a missing `python`, `squashfs-tools`, or `fuse2` package. Hidden lists AppImages in `~/Applications` with no launcher from this plugin.
+v0.1.20: install, update, list, open, remove, unlist, and relist. The app list scrolls inside the panel when it is taller than the card. Up and Down keep the selected row on screen, and the switches under the list stay visible. A faint mark at the bottom of the list shows when more apps are below. A confirmed extract stops after 120 seconds, and closing the panel stops the extract and the processes it started, including a cancel that arrives while the extract is starting. Dropping a file on the bar icon opens the panel after the drag ends. Holding a file on the icon highlights it and does not open the panel. After Install the panel stays on the list and does not keep an exclusive keyboard grab. Add uses the desktop portal in a separate process, returns the selected file when that dialog closes, and pins the dialog on Hyprland so it stays in front of a fullscreen window. A panel switch hides this plugin's app-launcher shortcut when the app has installed its own, and the app stays in the list. URL installs are https-only, require a SHA-256, and stop at 500 MiB. The pre-install preview reads metadata in place, without copying or running the AppImage, and without a whole-file size cap. The panel names a missing `python`, `squashfs-tools`, or `fuse2` package. Hidden lists AppImages in `~/Applications` with no launcher from this plugin.
 
 Not in this release: online update checks, GitHub/GitLab sources, side-by-side versions, background fetch, notifications. Not Flatpak.
 

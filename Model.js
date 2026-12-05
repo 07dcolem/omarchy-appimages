@@ -115,8 +115,8 @@ function planFromInspect(data) {
       replace: false,
       enabled: false,
       title: "Cannot install this file",
-      detail: "That destination is already used by another installed AppImage.",
-      note: "Rename the file, or remove the app that uses it.",
+      detail: "That path already exists in Applications and is not this app's current payload.",
+      note: "Rename the file you are installing, or remove the one already there.",
       button: "Install"
     }, data)
   }

@@ -118,6 +118,13 @@ payload_in_use() {
   return 1
 }
 
+# True when TARGET is the file this app's launcher already names. A different
+# file that only shares the basename is not this payload.
+own_current_payload() {
+  [[ $EXISTING == true && -n $OLD_PAYLOAD && -e $OLD_PAYLOAD && -e $TARGET ]] || return 1
+  [[ $OLD_PAYLOAD -ef $TARGET ]]
+}
+
 print_inspect() {
   # One JSON object on stdout. Warnings stay on stderr so a caller can parse
   # the object even when libfuse is missing.
@@ -983,6 +990,7 @@ OLD_VERSION_SOURCE=""
 EXISTING=false
 PAYLOAD_CONFLICT=false
 SAME_FILE=false
+BYTE_MATCH=false
 
 if [[ -e $DESKTOP_FILE ]]; then
   EXISTING=true
@@ -1014,12 +1022,22 @@ if [[ $INSPECT == true ]]; then
   fi
 fi
 
-if [[ $SOURCE_FILE -ef $TARGET ]]; then
+# Never replace a file already at TARGET unless it is this app's current
+# payload and the caller is updating it. The same inode, or the same bytes
+# in a regular non-symlink file, stays in place. Anything else already there
+# is a conflict, including an unlisted file no launcher names. Do not invent
+# a new filename.
+if [[ -e $TARGET && $SOURCE_FILE -ef $TARGET ]]; then
   SAME_FILE=true
+elif [[ -e $TARGET ]] && files_match "$SOURCE_FILE" "$TARGET"; then
+  BYTE_MATCH=true
+  SAME_FILE=true
+elif [[ -e $TARGET ]] && ! own_current_payload; then
+  PAYLOAD_CONFLICT=true
 fi
 
-# Overwriting a payload another launcher points at would break that launcher.
-# The launcher being replaced is ignored: its own payload is not a conflict.
+# A different launcher that names this path still blocks an update. The
+# launcher being replaced is ignored. Identical bytes are not this case.
 if [[ $SAME_FILE == false && -e $TARGET ]] && payload_in_use "$TARGET" "$DESKTOP_FILE"; then
   PAYLOAD_CONFLICT=true
 fi
@@ -1027,6 +1045,12 @@ fi
 if [[ $INSPECT == true ]]; then
   print_inspect
   exit 0
+fi
+
+if [[ $PAYLOAD_CONFLICT == true ]]; then
+  echo "$TARGET already exists in Applications and is not this app's current payload." >&2
+  echo "Rename the file you are installing, or remove the one already there." >&2
+  exit 1
 fi
 
 if [[ $EXISTING == true ]]; then
@@ -1054,12 +1078,6 @@ if [[ $EXISTING == true ]]; then
   fi
 fi
 
-if [[ $PAYLOAD_CONFLICT == true ]]; then
-  echo "$TARGET already exists and is used by an installed AppImage." >&2
-  echo "Remove that one first, or rename the file you are installing." >&2
-  exit 1
-fi
-
 CATEGORIES=$(desktop_value Categories)
 WM_CLASS=$(desktop_value StartupWMClass)
 ICON_KEY=$(desktop_value Icon)
@@ -1072,11 +1090,23 @@ APP_COMMENT=$(desktop_value Comment)
 # A download's staging file is already our copy. A local file was copied into
 # .payload.staging.* before extract. Publish is a rename in this directory.
 # -T so a directory at the final name fails instead of swallowing the copy.
-# The original is removed only after that rename is checked. Clearing STAGING
-# first means a later failure cannot make cleanup delete the published file.
+# mv runs only when TARGET is absent, or when this update replaces this app's
+# own payload. Any other occupant is not renamed over. The original is removed
+# only after a real publish is checked.
+# Clearing STAGING first means a later failure cannot make cleanup delete the
+# published file.
 
-if [[ $SOURCE_FILE -ef $TARGET ]]; then
+may_replace_payload=false
+if [[ $REPLACE == true ]] && own_current_payload; then
+  may_replace_payload=true
+fi
+
+if [[ $SOURCE_FILE -ef $TARGET || $BYTE_MATCH == true ]]; then
   echo "Already in place: $TARGET"
+elif [[ -e $TARGET && $may_replace_payload == false ]]; then
+  echo "$TARGET already exists in Applications and is not this app's current payload." >&2
+  echo "Rename the file you are installing, or remove the one already there." >&2
+  exit 1
 else
   if ! mv -T -- "$STAGING" "$TARGET"; then
     if [[ $DOWNLOADED == true ]]; then
