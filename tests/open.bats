@@ -86,7 +86,7 @@ const named = context.layoutEntry({ layout: { right: ["07dcolem.appimages"] } },
 assert(named === "07dcolem.appimages", "string entry")
 assert(context.openWithPanelEnabled(named) === false, "string entry is off")
 const manifest = JSON.parse(fs.readFileSync(process.argv[3], "utf8"))
-assert(manifest.version === "0.1.26", "version")
+assert(manifest.version === "0.1.27", "version")
 assert(manifest.barWidget.defaults.openWithPanel === false, "default")
 assert(manifest.barWidget.defaults.dropDuplicateLaunchers === false, "duplicates default")
 const duplicate = manifest.barWidget.schema.find((item) => item.key === "dropDuplicateLaunchers")
@@ -174,17 +174,25 @@ JS
 }
 
 @test "association: a desktop file we did not write is left alone" {
+  local mode sum
   mkdir -p "$DESKTOP_DIR"
   printf 'not our handler\n' >"$HANDLER"
   omarchy-appimage-open --off
   [ "$(cat "$HANDLER")" = "not our handler" ]
 
+  # No recorded checksum. --on must not overwrite it or change the default.
   write_mimeapps '[Default Applications]' 'application/vnd.appimage=kept.desktop'
-  omarchy-appimage-open --on
-  printf 'replaced\n' >"$HANDLER"
-  omarchy-appimage-open --off
-  [ "$(cat "$HANDLER")" = "replaced" ]
+  mode=$(stat -c '%a' -- "$HANDLER")
+  sum=$(sha256sum -- "$HANDLER" | awk 'NR==1 { print $1 }')
+  run omarchy-appimage-open --on
+  [ "$status" -ne 0 ]
+  [ "$(cat "$HANDLER")" = "not our handler" ]
+  [ "$(stat -c '%a' -- "$HANDLER")" = "$mode" ]
+  [ "$(sha256sum -- "$HANDLER" | awk 'NR==1 { print $1 }')" = "$sum" ]
   [ "$(mime_default)" = "kept.desktop" ]
+  [ ! -e "$STATE" ]
+  [[ $output == *"Left the file in place: this file has no recorded checksum. Delete $HANDLER yourself if you want to turn the association on again."* ]]
+  [[ $output != *"omarchy-appimage-open:"* ]]
 }
 
 @test "association: plugin remove restores the saved handler" {
@@ -559,6 +567,121 @@ JS
   [ "$(mime_default)" = "kept.desktop" ]
   [ ! -e "$STATE" ]
   [[ $output == *"Left the file in place: no recorded checksum. Delete $MIME_PACKAGE yourself if you no longer need it."* ]]
+}
+
+@test "association: --on records a handler checksum and refreshes when it still matches" {
+  local sha again file_sha
+  write_mimeapps '[Default Applications]' 'application/vnd.appimage=kept.desktop'
+  omarchy-appimage-open --on
+  assert_handler_file
+  sha=$(jq -r '.handlerSha // ""' "$STATE")
+  file_sha=$(sha256sum -- "$HANDLER" | awk 'NR==1 { print $1 }')
+  [[ $sha =~ ^[0-9a-f]{64}$ ]]
+  [ "$sha" = "$file_sha" ]
+  [ "$(mime_default)" = "07dcolem-appimages-open.desktop" ]
+
+  omarchy-appimage-open --on
+  assert_handler_file
+  again=$(jq -r '.handlerSha // ""' "$STATE")
+  file_sha=$(sha256sum -- "$HANDLER" | awk 'NR==1 { print $1 }')
+  [[ $again =~ ^[0-9a-f]{64}$ ]]
+  [ "$again" = "$file_sha" ]
+  [ "$(mime_default)" = "07dcolem-appimages-open.desktop" ]
+  [ "$(jq -r .previous "$STATE")" = "kept.desktop" ]
+}
+
+@test "association: --on leaves a handler that has no recorded checksum" {
+  local mode sum state_sum apps_sum
+  write_mimeapps '[Default Applications]' 'application/vnd.appimage=kept.desktop'
+  omarchy-appimage-open --on
+  assert_handler_file
+  jq 'del(.handlerSha)' "$STATE" >"$TESTROOT/state.json"
+  mv -f -- "$TESTROOT/state.json" "$STATE"
+  mode=$(stat -c '%a' -- "$HANDLER")
+  sum=$(sha256sum -- "$HANDLER" | awk 'NR==1 { print $1 }')
+  state_sum=$(sha256sum -- "$STATE" | awk 'NR==1 { print $1 }')
+  apps_sum=$(sha256sum -- "$MIMEAPPS" | awk 'NR==1 { print $1 }')
+  : >"$STUB_LOG"
+  run omarchy-appimage-open --on
+  [ "$status" -ne 0 ]
+  [ "$(stat -c '%a' -- "$HANDLER")" = "$mode" ]
+  [ "$(sha256sum -- "$HANDLER" | awk 'NR==1 { print $1 }')" = "$sum" ]
+  [ "$(sha256sum -- "$STATE" | awk 'NR==1 { print $1 }')" = "$state_sum" ]
+  [ "$(sha256sum -- "$MIMEAPPS" | awk 'NR==1 { print $1 }')" = "$apps_sum" ]
+  [ "$(mime_default)" = "07dcolem-appimages-open.desktop" ]
+  [ -z "$(jq -r '.handlerSha // ""' "$STATE")" ]
+  ! stub_called update-desktop-database
+  [[ $output == *"Left the file in place: this file has no recorded checksum. Delete $HANDLER yourself if you want to turn the association on again."* ]]
+  [[ $output != *"no longer need it"* ]]
+}
+
+@test "association: --on leaves a handler whose checksum is malformed" {
+  local mode sum state_sum apps_sum
+  write_mimeapps '[Default Applications]' 'application/vnd.appimage=kept.desktop'
+  omarchy-appimage-open --on
+  assert_handler_file
+  jq '.handlerSha = "ABCD"' "$STATE" >"$TESTROOT/state.json"
+  mv -f -- "$TESTROOT/state.json" "$STATE"
+  mode=$(stat -c '%a' -- "$HANDLER")
+  sum=$(sha256sum -- "$HANDLER" | awk 'NR==1 { print $1 }')
+  state_sum=$(sha256sum -- "$STATE" | awk 'NR==1 { print $1 }')
+  apps_sum=$(sha256sum -- "$MIMEAPPS" | awk 'NR==1 { print $1 }')
+  run omarchy-appimage-open --on
+  [ "$status" -ne 0 ]
+  [ "$(stat -c '%a' -- "$HANDLER")" = "$mode" ]
+  [ "$(sha256sum -- "$HANDLER" | awk 'NR==1 { print $1 }')" = "$sum" ]
+  [ "$(sha256sum -- "$STATE" | awk 'NR==1 { print $1 }')" = "$state_sum" ]
+  [ "$(sha256sum -- "$MIMEAPPS" | awk 'NR==1 { print $1 }')" = "$apps_sum" ]
+  [ "$(mime_default)" = "07dcolem-appimages-open.desktop" ]
+  [ "$(jq -r .handlerSha "$STATE")" = "ABCD" ]
+  [[ $output == *"Left the file in place: this file has no recorded checksum. Delete $HANDLER yourself if you want to turn the association on again."* ]]
+}
+
+@test "association: --on leaves a handler whose bytes changed" {
+  local mode sum state_sum apps_sum
+  write_mimeapps '[Default Applications]' 'application/vnd.appimage=kept.desktop'
+  omarchy-appimage-open --on
+  assert_handler_file
+  printf 'user-note\n' >>"$HANDLER"
+  chmod 640 "$HANDLER"
+  mode=$(stat -c '%a' -- "$HANDLER")
+  sum=$(sha256sum -- "$HANDLER" | awk 'NR==1 { print $1 }')
+  state_sum=$(sha256sum -- "$STATE" | awk 'NR==1 { print $1 }')
+  apps_sum=$(sha256sum -- "$MIMEAPPS" | awk 'NR==1 { print $1 }')
+  run omarchy-appimage-open --on
+  [ "$status" -ne 0 ]
+  [ "$(stat -c '%a' -- "$HANDLER")" = "$mode" ]
+  [ "$(sha256sum -- "$HANDLER" | awk 'NR==1 { print $1 }')" = "$sum" ]
+  [ "$(sha256sum -- "$STATE" | awk 'NR==1 { print $1 }')" = "$state_sum" ]
+  [ "$(sha256sum -- "$MIMEAPPS" | awk 'NR==1 { print $1 }')" = "$apps_sum" ]
+  [ "$(mime_default)" = "07dcolem-appimages-open.desktop" ]
+  grep -qx 'user-note' "$HANDLER"
+  [[ $output == *"Left the file in place: it changed since install. Delete $HANDLER yourself if you want to turn the association on again."* ]]
+  [[ $output != *"no longer need it"* ]]
+}
+
+@test "association: --on does not overwrite a mime package already at that path" {
+  local mode sum mime_sha
+  export XDG_DATA_DIRS="$TESTROOT/empty-share"
+  mkdir -p "$XDG_DATA_DIRS"
+  write_mimeapps '[Default Applications]' 'application/vnd.appimage=kept.desktop'
+  omarchy-appimage-open --on
+  [ -f "$MIME_PACKAGE" ]
+  mime_sha=$(jq -r '.mimeSha // ""' "$STATE")
+  [[ $mime_sha =~ ^[0-9a-f]{64}$ ]]
+  [ "$mime_sha" = "$(sha256sum -- "$MIME_PACKAGE" | awk 'NR==1 { print $1 }')" ]
+  # A later --on that is not already the default still installs the handler,
+  # and still does not replace a package that is already there.
+  write_mimeapps '[Default Applications]' 'application/vnd.appimage=other.desktop'
+  chmod 640 "$MIME_PACKAGE"
+  mode=$(stat -c '%a' -- "$MIME_PACKAGE")
+  sum=$(sha256sum -- "$MIME_PACKAGE" | awk 'NR==1 { print $1 }')
+  omarchy-appimage-open --on
+  [ "$(stat -c '%a' -- "$MIME_PACKAGE")" = "$mode" ]
+  [ "$(sha256sum -- "$MIME_PACKAGE" | awk 'NR==1 { print $1 }')" = "$sum" ]
+  [ "$(jq -r .mimeSha "$STATE")" = "$mime_sha" ]
+  [ "$(mime_default)" = "07dcolem-appimages-open.desktop" ]
+  assert_handler_file
 }
 
 # Runs the real ln, then drops read permission on one published path so the

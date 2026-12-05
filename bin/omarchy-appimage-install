@@ -343,6 +343,118 @@ hash_payload_file() {
   PAYLOAD_PRE_SHA=$sha
 }
 
+# 0 when content_id of $1 is PAYLOAD_PRE_SHA. Prints the checksum message
+# and returns 1 otherwise. Does not publish and does not remove the source.
+payload_digest_matches() {
+  local path=$1 post_status=0 post_id="" post_sha=""
+  post_id=$(content_id "$path" "$CONTENT_ID_PAYLOAD_MAX") || post_status=$?
+  if ((post_status == 0)); then
+    read -r post_sha _ _ <<<"$post_id"
+  fi
+  if ((post_status == 0)) && digest_is_sha256 "$post_sha" && [[ $post_sha == "$PAYLOAD_PRE_SHA" ]]; then
+    return 0
+  fi
+  if ((post_status == 2)); then
+    echo "This AppImage is too large to record a checksum. The original was left in place." >&2
+  else
+    echo "Could not record a checksum of the published AppImage. The original was left in place." >&2
+  fi
+  return 1
+}
+
+# Hard-link TARGET to a unique name in Applications that does not end in
+# .AppImage. The old inode stays reachable if the new name replaces TARGET.
+# A failed link leaves nothing behind.
+hold_payload_backup() {
+  local backup="" dir="" info=""
+  dir=$APPIMAGE_DIR
+  [[ -d $dir && ! -L $dir ]] || return 1
+  [[ -f $TARGET && ! -L $TARGET ]] || return 1
+  info=$(/usr/bin/stat -c '%d %i' -- "$TARGET") || return 1
+  [[ $info == "$CONTENT_DEV $CONTENT_INO" ]] || return 1
+  backup=$(/usr/bin/mktemp -u "$dir/.payload.backup.XXXXXXXXXX") || return 1
+  case $backup in
+  "$dir"/.payload.backup.*) ;;
+  *) return 1 ;;
+  esac
+  case $backup in
+  *.AppImage | *.appimage) return 1 ;;
+  esac
+  [[ -e $backup || -L $backup ]] && return 1
+  if ! /usr/bin/ln -T -- "$TARGET" "$backup"; then
+    return 1
+  fi
+  PAYLOAD_BACKUP=$backup
+  read -r PAYLOAD_OLD_DEV PAYLOAD_OLD_INO <<<"$info"
+  if [[ -L $backup || ! -f $backup ]] || ! [[ $TARGET -ef $backup ]]; then
+    /usr/bin/rm -f -- "$backup" || true
+    PAYLOAD_BACKUP=""
+    PAYLOAD_OLD_DEV=""
+    PAYLOAD_OLD_INO=""
+    return 1
+  fi
+  return 0
+}
+
+# Drop the extra name only when it is still the same inode as TARGET.
+# A backup that is the only name for the old inode is left on disk.
+drop_payload_backup_link() {
+  [[ -n ${PAYLOAD_BACKUP-} ]] || return 0
+  if [[ -f $PAYLOAD_BACKUP && ! -L $PAYLOAD_BACKUP && -f $TARGET && ! -L $TARGET && $TARGET -ef $PAYLOAD_BACKUP ]]; then
+    /usr/bin/rm -f -- "$PAYLOAD_BACKUP" || true
+  fi
+  PAYLOAD_BACKUP=""
+  return 0
+}
+
+# Put the old inode back at TARGET. Used when the new bytes are published
+# and the new launcher is not. The backup must still be the old inode, and
+# TARGET must still be the inode this run just published (or the name must
+# be gone). Any other TARGET is left alone, and so is the backup.
+restore_payload_backup() {
+  local info="" target_info=""
+  [[ ${PAYLOAD_REPLACED-} == true ]] || return 0
+  [[ ${LAUNCHER_PUBLISHED-} == true ]] && return 0
+  [[ -n ${PAYLOAD_BACKUP-} ]] || return 0
+  if [[ ! -f $PAYLOAD_BACKUP || -L $PAYLOAD_BACKUP ]]; then
+    return 0
+  fi
+  info=$(/usr/bin/stat -c '%d %i' -- "$PAYLOAD_BACKUP" 2>/dev/null || true)
+  [[ $info == "$PAYLOAD_OLD_DEV $PAYLOAD_OLD_INO" ]] || return 0
+  if [[ -e $TARGET || -L $TARGET ]]; then
+    target_info=$(/usr/bin/stat -c '%d %i' -- "$TARGET" 2>/dev/null || true)
+    if [[ $target_info == "$info" ]]; then
+      /usr/bin/rm -f -- "$PAYLOAD_BACKUP" || true
+      PAYLOAD_BACKUP=""
+      PAYLOAD_REPLACED=false
+      return 0
+    fi
+    # Not the inode this run published. Do not replace someone else's file.
+    [[ -n $PAYLOAD_NEW_DEV && $target_info == "$PAYLOAD_NEW_DEV $PAYLOAD_NEW_INO" ]] || return 0
+  fi
+  if /usr/bin/mv -T -- "$PAYLOAD_BACKUP" "$TARGET"; then
+    PAYLOAD_BACKUP=""
+    PAYLOAD_REPLACED=false
+  fi
+  return 0
+}
+
+# The new launcher is in place. Unlink the old inode's extra name only.
+# Never unlink the inode now at TARGET.
+release_payload_backup() {
+  local info="" target_info=""
+  [[ -n ${PAYLOAD_BACKUP-} ]] || return 0
+  if [[ -f $PAYLOAD_BACKUP && ! -L $PAYLOAD_BACKUP ]]; then
+    info=$(/usr/bin/stat -c '%d %i' -- "$PAYLOAD_BACKUP" 2>/dev/null || true)
+    target_info=$(/usr/bin/stat -c '%d %i' -- "$TARGET" 2>/dev/null || true)
+    if [[ $info == "$PAYLOAD_OLD_DEV $PAYLOAD_OLD_INO" && -n $target_info && $target_info != "$info" ]]; then
+      /usr/bin/rm -f -- "$PAYLOAD_BACKUP" || true
+    fi
+  fi
+  PAYLOAD_BACKUP=""
+  return 0
+}
+
 # 0 when this launcher names the payload. 2 when the file cannot be read.
 # 1 when it does not name the payload. Exec and TryExec stay raw, matching
 # the previous scan. Duplicated in omarchy-appimage-remove.
@@ -689,13 +801,15 @@ announce_published() {
 # check is left as it is. -T so a directory at that name fails instead of
 # taking the copy inside itself. ln does not follow a symlink. mv -T is only
 # the authorized replace of this app's own payload, which already occupies
-# the name, and only when the recorded checksum still matches. After a
-# successful link, clear STAGING before unlinking the staging name: the two
-# names are one inode, and cleanup must not rm it.
-# Does not remove the user's source. The caller does that only after the
-# published digest matches the digest hashed here.
+# the name, and only when the recorded checksum still matches. The old inode
+# is hard-linked aside first and stays until the new launcher is published.
+# After a successful link, clear STAGING before unlinking the staging name:
+# the two names are one inode, and cleanup must not rm it.
+# Does not remove the user's source. A free name removes it only after the
+# published digest matches. A same-name replace removes it only after the
+# new launcher is in place.
 publish_payload() {
-  local staging_name may_replace_payload
+  local staging_name may_replace_payload info=""
   may_replace_payload=false
   if [[ $REPLACE == true ]] && own_current_payload && [[ ! -L $TARGET ]]; then
     may_replace_payload=true
@@ -725,9 +839,37 @@ publish_payload() {
       exit 1
     fi
     hash_payload_file "$STAGING" || exit 1
-    # Again, immediately before the replacing rename.
     if [[ -L $TARGET ]] || ! payload_still_ours "$TARGET" "$OLD_PAYLOAD_SHA" \
       || ! path_inode_is "$TARGET" "$CONTENT_DEV" "$CONTENT_INO"; then
+      say_payload_changed
+      exit 1
+    fi
+    # Nothing has been renamed. A failed link leaves TARGET and the launcher.
+    if ! hold_payload_backup; then
+      echo "Could not keep the installed AppImage. Nothing was changed." >&2
+      exit 1
+    fi
+    if [[ -L $STAGING || ! -f $STAGING ]]; then
+      echo "Refusing to change the mode of $STAGING." >&2
+      exit 1
+    fi
+    chmod +x -- "$STAGING"
+    # Final checksum of the bytes about to be published, before TARGET moves.
+    if ! payload_digest_matches "$STAGING"; then
+      exit 1
+    fi
+    # Again, immediately before the replacing rename. TARGET must still be
+    # the inode the backup names, and that inode must still match the digest.
+    if [[ -L $TARGET ]] || ! payload_still_ours "$TARGET" "$OLD_PAYLOAD_SHA" \
+      || ! path_inode_is "$TARGET" "$CONTENT_DEV" "$CONTENT_INO"; then
+      say_payload_changed
+      exit 1
+    fi
+    if [[ -L $PAYLOAD_BACKUP || ! -f $PAYLOAD_BACKUP ]] || ! [[ $TARGET -ef $PAYLOAD_BACKUP ]]; then
+      say_payload_changed
+      exit 1
+    fi
+    if ! path_inode_is "$TARGET" "$PAYLOAD_OLD_DEV" "$PAYLOAD_OLD_INO"; then
       say_payload_changed
       exit 1
     fi
@@ -735,6 +877,16 @@ publish_payload() {
       fail_publish
     fi
     STAGING=""
+    PAYLOAD_REPLACED=true
+    # The inode just published. Restore puts the backup back only while
+    # TARGET is still this inode, or the name is gone.
+    info=""
+    info=$(/usr/bin/stat -c '%d %i' -- "$TARGET" 2>/dev/null || true)
+    read -r PAYLOAD_NEW_DEV PAYLOAD_NEW_INO <<<"$info" || true
+    if ! payload_digest_matches "$TARGET"; then
+      exit 1
+    fi
+    PAYLOAD_SHA=$PAYLOAD_PRE_SHA
   else
     hash_payload_file "$STAGING" || exit 1
     staging_name=$STAGING
@@ -1520,6 +1672,16 @@ INSPECT_COPY=""
 DESKTOP_READ=""
 LAUNCHER_TMP=""
 METADATA_WARNING=""
+# Same-name replace. The backup is a hard link of the old payload. It is
+# removed only after the new launcher is published. Cleanup restores TARGET
+# from it when this process replaced TARGET and did not publish the launcher.
+PAYLOAD_BACKUP=""
+PAYLOAD_OLD_DEV=""
+PAYLOAD_OLD_INO=""
+PAYLOAD_NEW_DEV=""
+PAYLOAD_NEW_INO=""
+PAYLOAD_REPLACED=false
+LAUNCHER_PUBLISHED=false
 # The supervised --appimage-extract, when one is running. Cancel and timeout
 # kill this process group, not only the installer Quickshell started.
 EXTRACT_PID=""
@@ -1539,9 +1701,24 @@ fi
 cleanup() {
   # STAGING is a download or a copy we made. It is never the user's original.
   # LAUNCHER_TMP is the unpublished launcher name and nothing else.
+  # A same-name backup is not staging: restore TARGET from it when the new
+  # launcher is not in place, or drop the extra name when TARGET is still
+  # the old inode. Never unlink that old inode before the launcher is published,
+  # and never unlink the inode now published at TARGET.
+  if [[ ${LAUNCHER_PUBLISHED-} == true ]]; then
+    :
+  elif [[ ${PAYLOAD_REPLACED-} == true ]]; then
+    restore_payload_backup
+  else
+    drop_payload_backup_link
+  fi
   [[ -n $LAUNCHER_TMP ]] && rm -f -- "$LAUNCHER_TMP"
   LAUNCHER_TMP=""
-  [[ -n $STAGING && -e $STAGING ]] && rm -f -- "$STAGING"
+  # A different path that names the published inode is only the staging link.
+  # Removing that name leaves TARGET. Never rm the TARGET path itself.
+  if [[ -n $STAGING && -e $STAGING && $STAGING != "$TARGET" ]]; then
+    rm -f -- "$STAGING"
+  fi
   if [[ -n $STAGE_DIR && $STAGE_DIR == "$APPIMAGE_DIR"/.download.* && -d $STAGE_DIR ]]; then
     rm -rf "$STAGE_DIR"
   fi
@@ -2005,35 +2182,29 @@ APP_COMMENT=$(desktop_value Comment)
 
 publish_payload
 
-# chmod follows a symlink. The published payload is a regular file.
-if [[ -f $TARGET && ! -L $TARGET ]]; then
-  chmod +x -- "$TARGET"
-fi
-
-# The bytes now at TARGET must be the bytes hashed before publish. A mismatch
-# or a failed hash writes no launcher and does not remove the user's source.
-# A file already published stays where it is.
-post_status=0
-post_id=$(content_id "$TARGET" "$CONTENT_ID_PAYLOAD_MAX") || post_status=$?
-post_sha=""
-if ((post_status == 0)); then
-  read -r post_sha _ _ <<<"$post_id"
-fi
-if ((post_status != 0)) || ! digest_is_sha256 "$post_sha" || [[ $post_sha != "$PAYLOAD_PRE_SHA" ]]; then
-  if ((post_status == 2)); then
-    echo "This AppImage is too large to record a checksum. The original was left in place." >&2
-  else
-    echo "Could not record a checksum of the published AppImage. The original was left in place." >&2
+# A same-name replace already checked the new bytes, and the source stays
+# until the new launcher is in place. Free-name and already-in-place installs
+# still check here, and a free name may remove the source before the launcher.
+if [[ $PAYLOAD_REPLACED != true ]]; then
+  # chmod follows a symlink. The published payload is a regular file.
+  if [[ -f $TARGET && ! -L $TARGET ]]; then
+    chmod +x -- "$TARGET"
   fi
-  exit 1
-fi
-PAYLOAD_SHA=$post_sha
 
-# The digest matches. Only now may the original be removed.
-if [[ $SOURCE_FILE -ef $TARGET || $BYTE_MATCH == true ]]; then
-  echo "Already in place: $TARGET"
-else
-  announce_published
+  # The bytes now at TARGET must be the bytes hashed before publish. A mismatch
+  # or a failed hash writes no launcher and does not remove the user's source.
+  # A file already published stays where it is.
+  if ! payload_digest_matches "$TARGET"; then
+    exit 1
+  fi
+  PAYLOAD_SHA=$PAYLOAD_PRE_SHA
+
+  # The digest matches. Only now may the original be removed.
+  if [[ $SOURCE_FILE -ef $TARGET || $BYTE_MATCH == true ]]; then
+    echo "Already in place: $TARGET"
+  else
+    announce_published
+  fi
 fi
 
 # --- icon ---
@@ -2153,6 +2324,11 @@ chmod 0644 -- "$LAUNCHER_TMP"
 
 if [[ ! -e $DESKTOP_FILE && ! -L $DESKTOP_FILE ]]; then
   if ln -T -- "$LAUNCHER_TMP" "$DESKTOP_FILE"; then
+    # Set before the temp name is removed, so a crash here does not put the
+    # old payload back over a launcher that already names the new checksum.
+    if [[ $PAYLOAD_REPLACED == true ]]; then
+      LAUNCHER_PUBLISHED=true
+    fi
     rm -f -- "$LAUNCHER_TMP"
     LAUNCHER_TMP=""
   else
@@ -2173,7 +2349,17 @@ else
     refuse_not_our_launcher
   fi
   mv -T -- "$LAUNCHER_TMP" "$DESKTOP_FILE"
+  if [[ $PAYLOAD_REPLACED == true ]]; then
+    LAUNCHER_PUBLISHED=true
+  fi
   LAUNCHER_TMP=""
+fi
+
+# The old payload inode stays until this launcher is in place. Then the
+# backup name goes, and a same-name install may remove the user's source.
+if [[ $LAUNCHER_PUBLISHED == true ]]; then
+  release_payload_backup
+  announce_published
 fi
 
 # The new launcher is in place. The previous payload goes only when it is a

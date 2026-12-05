@@ -649,6 +649,8 @@ teardown() { harness_teardown; }
   payload_sha=$(desktop_key "$DESKTOP_DIR/Same App.desktop" X-AppImage-Payload-SHA256)
   [[ $payload_sha =~ ^[0-9a-f]{64}$ ]]
   [ "$payload_sha" = "$sum" ]
+  [ -z "$(find "$APPS_DIR" -name '.payload.backup.*' -print -quit)" ]
+  [ -z "$(find "$APPS_DIR" -name '.payload.staging.*' -print -quit)" ]
 }
 
 @test "install: --replace sweeps an old icon of a different resolution" {
@@ -2662,6 +2664,155 @@ EOF
   [ ! -e "$DESKTOP_DIR/Foo.desktop" ]
   [ -z "$(find "$DESKTOP_DIR" -name '*.desktop' -print -quit)" ]
   [ -z "$(find "$APPS_DIR" -name '.payload.staging.*' -print -quit)" ]
+}
+
+# PATH mv that fails only when the destination is a desktop file. The payload
+# rename still uses /usr/bin/mv through this wrapper. Restore does not: it
+# calls /usr/bin/mv directly.
+fail_desktop_mv() {
+  local dir="$TESTROOT/desktop-mv-bin"
+  mkdir -p "$dir"
+  cat >"$dir/mv" <<'EOF'
+#!/bin/bash
+dest="${@: -1}"
+case $dest in
+*.desktop) exit 1 ;;
+esac
+exec /usr/bin/mv "$@"
+EOF
+  chmod +x "$dir/mv"
+  printf '%s' "$dir"
+}
+
+# The second chmod +x of a .payload.staging.* name drops read permission.
+# The first one, which extract needs, is the real chmod.
+unreadable_before_replace_chmod() {
+  local dir="$TESTROOT/prerename-chmod-bin"
+  mkdir -p "$dir"
+  cat >"$dir/chmod" <<EOF
+#!/bin/bash
+plusx=0
+staged=""
+for arg in "\$@"; do
+  case \$arg in
+  +x) plusx=1 ;;
+  *.payload.staging.*) staged=\$arg ;;
+  esac
+done
+if [[ \$plusx -eq 1 && -n \$staged ]]; then
+  n=0
+  if [[ -f $TESTROOT/chmod-staging-count ]]; then
+    n=\$(cat -- "$TESTROOT/chmod-staging-count")
+  fi
+  n=\$((n + 1))
+  printf '%s' "\$n" >"$TESTROOT/chmod-staging-count"
+  if [[ \$n -eq 2 ]]; then
+    exec /usr/bin/chmod 0 -- "\$staged"
+  fi
+fi
+exec /usr/bin/chmod "\$@"
+EOF
+  chmod +x "$dir/chmod"
+  printf '%s' "$dir"
+}
+
+# After a same-name mv of staging onto the AppImage, drop read permission so
+# the post-rename checksum cannot open the new inode. Restore uses /usr/bin/mv.
+unreadable_after_replace_mv() {
+  local dir="$TESTROOT/postrename-mv-bin"
+  mkdir -p "$dir"
+  cat >"$dir/mv" <<'EOF'
+#!/bin/bash
+src=""
+dest="${@: -1}"
+for arg in "$@"; do
+  case $arg in
+  *.payload.staging.*) src=$arg ;;
+  esac
+done
+case $dest in
+*.AppImage)
+  if [[ -n $src ]]; then
+    /usr/bin/mv "$@" || exit $?
+    /usr/bin/chmod 0 -- "$dest"
+    exit 0
+  fi
+  ;;
+esac
+exec /usr/bin/mv "$@"
+EOF
+  chmod +x "$dir/mv"
+  printf '%s' "$dir"
+}
+
+assert_same_name_replace_rolled_back() {
+  local mode="$1" sum="$2" launcher_sum="$3" launcher_mode="$4" source_sum="$5"
+  [ -e "$HOME/Downloads/App.AppImage" ]
+  [ "$(sha256sum -- "$HOME/Downloads/App.AppImage" | awk 'NR==1 { print $1 }')" = "$source_sum" ]
+  [ -f "$APPS_DIR/App.AppImage" ]
+  [ ! -L "$APPS_DIR/App.AppImage" ]
+  [ "$(stat -c '%a' -- "$APPS_DIR/App.AppImage")" = "$mode" ]
+  [ "$(sha256sum -- "$APPS_DIR/App.AppImage" | awk 'NR==1 { print $1 }')" = "$sum" ]
+  [ -f "$DESKTOP_DIR/Same App.desktop" ]
+  [ "$(stat -c '%a' -- "$DESKTOP_DIR/Same App.desktop")" = "$launcher_mode" ]
+  [ "$(sha256sum -- "$DESKTOP_DIR/Same App.desktop" | awk 'NR==1 { print $1 }')" = "$launcher_sum" ]
+  [ "$(desktop_key "$DESKTOP_DIR/Same App.desktop" X-AppImage-Version)" = "1.0" ]
+  [ "$(desktop_key "$DESKTOP_DIR/Same App.desktop" X-AppImage-Payload-SHA256)" = "$sum" ]
+  [ -z "$(find "$APPS_DIR" -name '.payload.backup.*' -print -quit)" ]
+  [ -z "$(find "$APPS_DIR" -name '.payload.staging.*' -print -quit)" ]
+  [ -z "$(find "$DESKTOP_DIR" -name '.appimage-launcher.*' -print -quit)" ]
+  [[ $output != *"Moved "* ]]
+  [[ $output != *"You can now find"* ]]
+}
+
+@test "install: a same-name replace that cannot publish the launcher restores the payload" {
+  local mode sum launcher_sum launcher_mode source_sum dir
+  make_appimage "$HOME/Downloads/App.AppImage" --name "Same App" --version "1.0"
+  omarchy-appimage-install "$HOME/Downloads/App.AppImage" >/dev/null
+  mode=$(stat -c '%a' -- "$APPS_DIR/App.AppImage")
+  sum=$(sha256sum -- "$APPS_DIR/App.AppImage" | awk 'NR==1 { print $1 }')
+  launcher_mode=$(stat -c '%a' -- "$DESKTOP_DIR/Same App.desktop")
+  launcher_sum=$(sha256sum -- "$DESKTOP_DIR/Same App.desktop" | awk 'NR==1 { print $1 }')
+  make_appimage "$HOME/Downloads/App.AppImage" --name "Same App" --version "2.0"
+  source_sum=$(sha256sum -- "$HOME/Downloads/App.AppImage" | awk 'NR==1 { print $1 }')
+  dir=$(fail_desktop_mv)
+  run env PATH="$dir:$PATH" omarchy-appimage-install --replace "$HOME/Downloads/App.AppImage"
+  [ "$status" -ne 0 ]
+  assert_same_name_replace_rolled_back "$mode" "$sum" "$launcher_sum" "$launcher_mode" "$source_sum"
+}
+
+@test "install: a same-name replace restores when the pre-rename checksum cannot be read" {
+  local mode sum launcher_sum launcher_mode source_sum dir
+  make_appimage "$HOME/Downloads/App.AppImage" --name "Same App" --version "1.0"
+  omarchy-appimage-install "$HOME/Downloads/App.AppImage" >/dev/null
+  mode=$(stat -c '%a' -- "$APPS_DIR/App.AppImage")
+  sum=$(sha256sum -- "$APPS_DIR/App.AppImage" | awk 'NR==1 { print $1 }')
+  launcher_mode=$(stat -c '%a' -- "$DESKTOP_DIR/Same App.desktop")
+  launcher_sum=$(sha256sum -- "$DESKTOP_DIR/Same App.desktop" | awk 'NR==1 { print $1 }')
+  make_appimage "$HOME/Downloads/App.AppImage" --name "Same App" --version "2.0"
+  source_sum=$(sha256sum -- "$HOME/Downloads/App.AppImage" | awk 'NR==1 { print $1 }')
+  dir=$(unreadable_before_replace_chmod)
+  run env PATH="$dir:$PATH" omarchy-appimage-install --replace "$HOME/Downloads/App.AppImage"
+  [ "$status" -eq 1 ]
+  [[ $output == *"Could not record a checksum of the published AppImage. The original was left in place."* ]]
+  assert_same_name_replace_rolled_back "$mode" "$sum" "$launcher_sum" "$launcher_mode" "$source_sum"
+}
+
+@test "install: a same-name replace restores when the post-rename checksum cannot be read" {
+  local mode sum launcher_sum launcher_mode source_sum dir
+  make_appimage "$HOME/Downloads/App.AppImage" --name "Same App" --version "1.0"
+  omarchy-appimage-install "$HOME/Downloads/App.AppImage" >/dev/null
+  mode=$(stat -c '%a' -- "$APPS_DIR/App.AppImage")
+  sum=$(sha256sum -- "$APPS_DIR/App.AppImage" | awk 'NR==1 { print $1 }')
+  launcher_mode=$(stat -c '%a' -- "$DESKTOP_DIR/Same App.desktop")
+  launcher_sum=$(sha256sum -- "$DESKTOP_DIR/Same App.desktop" | awk 'NR==1 { print $1 }')
+  make_appimage "$HOME/Downloads/App.AppImage" --name "Same App" --version "2.0"
+  source_sum=$(sha256sum -- "$HOME/Downloads/App.AppImage" | awk 'NR==1 { print $1 }')
+  dir=$(unreadable_after_replace_mv)
+  run env PATH="$dir:$PATH" omarchy-appimage-install --replace "$HOME/Downloads/App.AppImage"
+  [ "$status" -eq 1 ]
+  [[ $output == *"Could not record a checksum of the published AppImage. The original was left in place."* ]]
+  assert_same_name_replace_rolled_back "$mode" "$sum" "$launcher_sum" "$launcher_mode" "$source_sum"
 }
 
 @test "install: the payload checksum cap covers a URL download and a large local file" {

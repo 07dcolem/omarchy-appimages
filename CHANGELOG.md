@@ -5,6 +5,17 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.1.27 - 2026-12-05
+
+### Fixed
+
+- A same-name update keeps the previous AppImage until the new file and its launcher are both in place. If either step fails, the previous file and the previous launcher stay as they were.
+- Turning the AppImage association on replaces the handler only when its recorded checksum still matches. With no recorded checksum, or when the file has changed, the handler stays and the association is not changed.
+
+### Changed
+
+- Plugin version is 0.1.27.
+
 ## 0.1.26 - 2026-12-05
 
 ### Fixed

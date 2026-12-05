@@ -126,8 +126,12 @@ with_lock() {
   flock 9
 }
 
+# Publish $3 to $1 at mode $2.
+# $4 is the policy. Empty is a private file (state, generation, mimeapps):
+# a regular file may be replaced. "create" never replaces. "prove" replaces
+# only when $5 is the recorded digest of the file that is there now.
 atomic_install() {
-  local dest=$1 mode=$2 body=$3
+  local dest=$1 mode=$2 body=$3 policy=${4-} recorded=${5-}
   local dir tmp
   dir=$(dirname -- "$dest")
   if [[ -L $dir ]]; then
@@ -144,7 +148,8 @@ atomic_install() {
   chmod "$mode" "$tmp"
   printf '%s\n' "$body" >"$tmp"
   # A new name is a no-clobber link. mv -T replaces only a regular file, and
-  # only after a fresh lstat, so a symlink is not followed.
+  # only after a fresh lstat, so a symlink is not followed. A missing path,
+  # including one that is not a dangling symlink, is that new name.
   if [[ -L $dest ]]; then
     rm -f -- "$tmp"
     die "refusing a symlink at $dest"
@@ -160,6 +165,25 @@ atomic_install() {
   if [[ -L $dest || ! -f $dest ]]; then
     rm -f -- "$tmp"
     die "refusing $dest"
+  fi
+  # A mime package that already exists is not replaced. The caller leaves it.
+  if [[ $policy == create ]]; then
+    rm -f -- "$tmp"
+    return 2
+  fi
+  # Handler overwrite: the recorded digest has to match, and the inode check
+  # is the last step before the rename. Private files do not pass "prove".
+  if [[ $policy == prove ]]; then
+    if ! replacement_proof "$dest" "$recorded"; then
+      rm -f -- "$tmp"
+      say_replacement_refused "$dest"
+      exit 1
+    fi
+    if [[ -L $dest || ! -f $dest ]] || ! path_inode_is "$dest" "$PROVE_DEV" "$PROVE_INO"; then
+      rm -f -- "$tmp"
+      say_on_changed "$dest"
+      exit 1
+    fi
   fi
   mv -T -- "$tmp" "$dest"
 }
@@ -425,6 +449,65 @@ say_left_changed() {
   printf '%s\n' "Left the file in place: it changed since install."
 }
 
+# --on refused an overwrite. One sentence. A CR or LF in the path is left out.
+say_on_no_proof() {
+  local path=$1
+  if [[ $path == *$'\n'* || $path == *$'\r'* ]]; then
+    printf '%s\n' "Left the file in place: this file has no recorded checksum. Delete yourself if you want to turn the association on again."
+  else
+    printf '%s\n' "Left the file in place: this file has no recorded checksum. Delete ${path} yourself if you want to turn the association on again."
+  fi
+}
+
+say_on_changed() {
+  local path=$1
+  if [[ $path == *$'\n'* || $path == *$'\r'* ]]; then
+    printf '%s\n' "Left the file in place: it changed since install. Delete yourself if you want to turn the association on again."
+  else
+    printf '%s\n' "Left the file in place: it changed since install. Delete ${path} yourself if you want to turn the association on again."
+  fi
+}
+
+say_replacement_refused() {
+  local path=$1
+  if [[ ${PROVE_REASON-} == noproof ]]; then
+    say_on_no_proof "$path"
+  else
+    say_on_changed "$path"
+  fi
+}
+
+# 0 when $2 is 64 lowercase hex and $1 still has those bytes.
+# Sets PROVE_DEV and PROVE_INO from the fd that was hashed.
+# On refusal sets PROVE_REASON to noproof or changed and returns 1.
+replacement_proof() {
+  local path=$1 recorded=$2 id="" got="" dev="" ino="" status=0
+  PROVE_DEV=""
+  PROVE_INO=""
+  PROVE_REASON=""
+  if ! digest_is_sha256 "$recorded"; then
+    PROVE_REASON=noproof
+    return 1
+  fi
+  id=$(content_id "$path" "$CONTENT_ID_ICON_MAX") || status=$?
+  if ((status != 0)); then
+    PROVE_REASON=changed
+    return 1
+  fi
+  read -r got dev ino <<<"$id"
+  if [[ $got != "$recorded" ]]; then
+    PROVE_REASON=changed
+    return 1
+  fi
+  if [[ -L $path || ! -f $path ]] || ! path_inode_is "$path" "$dev" "$ino"; then
+    PROVE_REASON=changed
+    return 1
+  fi
+  PROVE_DEV=$dev
+  PROVE_INO=$ino
+  return 0
+}
+
 read_state_field() {
   local key=$1 file raw
   file=$(state_file)
@@ -476,7 +559,7 @@ refresh_mime_database() {
 }
 
 install_mime_package_if_needed() {
-  local package body dir tmp pre sha old_umask
+  local package body dir tmp pre sha old_umask publish_status
   MIME_ADDED=
   MIME_SHA=
   mime_type_known && return 0
@@ -498,13 +581,21 @@ install_mime_package_if_needed() {
       die "Could not record a checksum of the mime package. Nothing was changed."
     }
     rm -f -- "$tmp"
-    atomic_install "$package" 644 "$body"
-    sha=$(hashed_file "$package") || die "Could not record a checksum of the mime package."
-    if [[ $sha != "$pre" ]]; then
-      die "Could not record a checksum of the mime package."
+    # Create only. A package already at this path, including one this plugin
+    # recorded, is not overwritten. A name that appears in the gap is the
+    # same: leave it, and do not record a file this run did not publish.
+    publish_status=0
+    atomic_install "$package" 644 "$body" create || publish_status=$?
+    if [[ $publish_status -eq 0 ]]; then
+      sha=$(hashed_file "$package") || die "Could not record a checksum of the mime package."
+      if [[ $sha != "$pre" ]]; then
+        die "Could not record a checksum of the mime package."
+      fi
+      MIME_ADDED=1
+      MIME_SHA=$sha
+    elif [[ $publish_status -ne 2 ]]; then
+      exit "$publish_status"
     fi
-    MIME_ADDED=1
-    MIME_SHA=$sha
   fi
   # A package that was already at this path is not ours. Refresh the database
   # either way, and leave a file we did not write for the owner to remove.
@@ -561,7 +652,7 @@ DESKTOP
 }
 
 write_handler() {
-  local file dir tmp pre sha body old_umask
+  local file dir tmp pre sha body old_umask recorded
   file=$(desktop_file)
   body=$(handler_body)
   dir=$(dirname -- "$file")
@@ -579,7 +670,13 @@ write_handler() {
     die "Could not record a checksum of the handler. Nothing was changed."
   }
   rm -f -- "$tmp"
-  atomic_install "$file" 644 "$body"
+  # An existing handler is replaced only when its recorded digest matches.
+  # The check runs again inside atomic_install, immediately before mv -T.
+  recorded=""
+  if [[ -e $file || -L $file ]]; then
+    recorded=$(read_state_field handlerSha)
+  fi
+  atomic_install "$file" 644 "$body" prove "$recorded"
   sha=$(hashed_file "$file") || die "Could not record a checksum of the handler."
   if [[ $sha != "$pre" ]]; then
     die "Could not record a checksum of the handler."
@@ -632,8 +729,22 @@ remove_handler() {
 }
 
 associate_on() {
-  local current previous added sha state
+  local current previous added sha state handler recorded
   command -v jq >/dev/null || die "jq is required"
+  # Refuse an unproven handler overwrite before the mime package, the saved
+  # default, or the desktop database. write_handler checks again before mv.
+  handler=$(desktop_file)
+  if [[ -L $handler ]]; then
+    die "refusing a symlink at $handler"
+  fi
+  if [[ -e $handler ]]; then
+    [[ -f $handler ]] || die "refusing $handler"
+    recorded=$(read_state_field handlerSha)
+    if ! replacement_proof "$handler" "$recorded"; then
+      say_replacement_refused "$handler"
+      exit 1
+    fi
+  fi
   current=$(read_user_default)
   safe_handler_list "$current" || die "refusing to edit an unexpected mimeapps entry"
   state=$(state_file)
