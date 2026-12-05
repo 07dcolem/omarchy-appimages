@@ -15,6 +15,9 @@ teardown() { harness_teardown; }
   [ -f "$DESKTOP_DIR/Foo Bar.desktop" ]
   [ -f "$ICONS_DIR/foo-bar.png" ]
   [[ $output == *"Moved"* ]]
+  payload_sha=$(desktop_key "$DESKTOP_DIR/Foo Bar.desktop" X-AppImage-Payload-SHA256)
+  [[ $payload_sha =~ ^[0-9a-f]{64}$ ]]
+  [ "$(sha256sum -- "$APPS_DIR/Foo.AppImage" | awk 'NR==1 { print $1 }')" = "$payload_sha" ]
 
   run desktop-file-validate "$DESKTOP_DIR/Foo Bar.desktop"
   [ "$status" -eq 0 ]
@@ -64,6 +67,9 @@ teardown() { harness_teardown; }
   [ "$status" -eq 0 ]
   [ -x "$APPS_DIR/Foo.AppImage" ]
   [[ $output == *"Already in place"* ]]
+  payload_sha=$(desktop_key "$DESKTOP_DIR/Foo.desktop" X-AppImage-Payload-SHA256)
+  [[ $payload_sha =~ ^[0-9a-f]{64}$ ]]
+  [ "$(sha256sum -- "$APPS_DIR/Foo.AppImage" | awk 'NR==1 { print $1 }')" = "$payload_sha" ]
 }
 
 @test "install: rejects a file that is not an AppImage without moving it" {
@@ -158,6 +164,10 @@ teardown() { harness_teardown; }
 
   [ -x "$APPS_DIR/Bar.AppImage" ]
   [ -f "$DESKTOP_DIR/Remote App.desktop" ]
+  payload_sha=$(desktop_key "$DESKTOP_DIR/Remote App.desktop" X-AppImage-Payload-SHA256)
+  [[ $payload_sha =~ ^[0-9a-f]{64}$ ]]
+  [ "$payload_sha" = "$sha" ]
+  [ "$(sha256sum -- "$APPS_DIR/Bar.AppImage" | awk 'NR==1 { print $1 }')" = "$payload_sha" ]
 }
 
 @test "install: a failed download leaves nothing at the final payload path" {
@@ -636,6 +646,9 @@ teardown() { harness_teardown; }
   [ "$(sha256sum -- "$APPS_DIR/App.AppImage" | awk 'NR==1 { print $1 }')" = "$sum" ]
   [ "$(desktop_key "$DESKTOP_DIR/Same App.desktop" X-AppImage-Version)" = "2.0" ]
   [ "$(desktop_key "$DESKTOP_DIR/Same App.desktop" X-AppImage-Payload)" = "$APPS_DIR/App.AppImage" ]
+  payload_sha=$(desktop_key "$DESKTOP_DIR/Same App.desktop" X-AppImage-Payload-SHA256)
+  [[ $payload_sha =~ ^[0-9a-f]{64}$ ]]
+  [ "$payload_sha" = "$sum" ]
 }
 
 @test "install: --replace sweeps an old icon of a different resolution" {
@@ -910,6 +923,9 @@ inspect_json() {
   [ "$(sha256sum -- "$HOME/Downloads/Foo.AppImage" | awk 'NR==1 { print $1 }')" = "$sum" ]
   [ -f "$DESKTOP_DIR/Foo.desktop" ]
   [ "$(desktop_key "$DESKTOP_DIR/Foo.desktop" X-AppImage-Payload)" = "$APPS_DIR/Foo.AppImage" ]
+  payload_sha=$(desktop_key "$DESKTOP_DIR/Foo.desktop" X-AppImage-Payload-SHA256)
+  [[ $payload_sha =~ ^[0-9a-f]{64}$ ]]
+  [ "$payload_sha" = "$sum" ]
   [ -z "$(find "$APPS_DIR" -name '.payload.staging.*' -print -quit)" ]
 }
 
@@ -2491,22 +2507,178 @@ restore_launcher_modes() {
   [ -f "$old" ]
   [ "$(stat -c '%a' -- "$old")" = "$mode" ]
   [ "$(sha256sum -- "$old" | awk 'NR==1 { print $1 }')" = "$sum" ]
-  [[ $output == *"Kept the previous payload $old: it changed since install"* ]]
+  [[ $output == *"Left the app file in place: it changed since install."* ]]
+  [[ $output != *"Kept the previous payload $old: it changed since install"* ]]
 }
 
 @test "install: --replace does not overwrite a same-path payload whose bytes changed" {
-  local mode sum
+  local mode sum launcher_sum source_sum
   make_appimage "$HOME/Downloads/App.AppImage" --name "Same App" --version "1.0"
   omarchy-appimage-install "$HOME/Downloads/App.AppImage" >/dev/null
   printf 'changed-payload\n' >>"$APPS_DIR/App.AppImage"
   mode=$(stat -c '%a' -- "$APPS_DIR/App.AppImage")
   sum=$(sha256sum -- "$APPS_DIR/App.AppImage" | awk 'NR==1 { print $1 }')
+  launcher_sum=$(sha256sum -- "$DESKTOP_DIR/Same App.desktop" | awk 'NR==1 { print $1 }')
   make_appimage "$HOME/Downloads/App.AppImage" --name "Same App" --version "2.0"
+  source_sum=$(sha256sum -- "$HOME/Downloads/App.AppImage" | awk 'NR==1 { print $1 }')
   run omarchy-appimage-install --replace "$HOME/Downloads/App.AppImage"
-  [ "$status" -ne 0 ]
+  [ "$status" -eq 1 ]
   [ -e "$HOME/Downloads/App.AppImage" ]
+  [ "$(sha256sum -- "$HOME/Downloads/App.AppImage" | awk 'NR==1 { print $1 }')" = "$source_sum" ]
   [ "$(stat -c '%a' -- "$APPS_DIR/App.AppImage")" = "$mode" ]
   [ "$(sha256sum -- "$APPS_DIR/App.AppImage" | awk 'NR==1 { print $1 }')" = "$sum" ]
+  [ "$(sha256sum -- "$DESKTOP_DIR/Same App.desktop" | awk 'NR==1 { print $1 }')" = "$launcher_sum" ]
   [ "$(desktop_key "$DESKTOP_DIR/Same App.desktop" X-AppImage-Version)" = "1.0" ]
-  [[ $output == *"Kept the previous payload $APPS_DIR/App.AppImage: it changed since install"* ]]
+  [[ $output == *"Left the app file in place: it changed since install."* ]]
+  [ -z "$(find "$APPS_DIR" -name '.payload.staging.*' -print -quit)" ]
+}
+
+@test "install: --replace with a new filename keeps a payload that has no recorded checksum" {
+  local old mode sum
+  make_appimage "$HOME/Downloads/App-1.0.AppImage" --name "Same App" --version "1.0"
+  omarchy-appimage-install "$HOME/Downloads/App-1.0.AppImage" >/dev/null
+  old="$APPS_DIR/App-1.0.AppImage"
+  sed -i '/^X-AppImage-Payload-SHA256=/d' "$DESKTOP_DIR/Same App.desktop"
+  mode=$(stat -c '%a' -- "$old")
+  sum=$(sha256sum -- "$old" | awk 'NR==1 { print $1 }')
+  make_appimage "$HOME/Downloads/App-2.0.AppImage" --name "Same App" --version "2.0"
+  run omarchy-appimage-install --replace "$HOME/Downloads/App-2.0.AppImage"
+  [ "$status" -eq 0 ]
+  [ -e "$APPS_DIR/App-2.0.AppImage" ]
+  [ -f "$old" ]
+  [ "$(stat -c '%a' -- "$old")" = "$mode" ]
+  [ "$(sha256sum -- "$old" | awk 'NR==1 { print $1 }')" = "$sum" ]
+  [ "$(desktop_key "$DESKTOP_DIR/Same App.desktop" X-AppImage-Version)" = "2.0" ]
+  [[ $output == *"Left the app file in place: this launcher has no recorded checksum. Delete $old yourself if you no longer need it."* ]]
+  recorded=$(desktop_key "$DESKTOP_DIR/Same App.desktop" X-AppImage-Payload-SHA256)
+  [[ $recorded =~ ^[0-9a-f]{64}$ ]]
+  [ "$(sha256sum -- "$APPS_DIR/App-2.0.AppImage" | awk 'NR==1 { print $1 }')" = "$recorded" ]
+}
+
+@test "install: --replace with a new filename keeps a payload whose checksum is malformed" {
+  local old mode sum
+  make_appimage "$HOME/Downloads/App-1.0.AppImage" --name "Same App" --version "1.0"
+  omarchy-appimage-install "$HOME/Downloads/App-1.0.AppImage" >/dev/null
+  old="$APPS_DIR/App-1.0.AppImage"
+  sed -i 's|^X-AppImage-Payload-SHA256=.*|X-AppImage-Payload-SHA256=ABCD|' "$DESKTOP_DIR/Same App.desktop"
+  mode=$(stat -c '%a' -- "$old")
+  sum=$(sha256sum -- "$old" | awk 'NR==1 { print $1 }')
+  make_appimage "$HOME/Downloads/App-2.0.AppImage" --name "Same App" --version "2.0"
+  run omarchy-appimage-install --replace "$HOME/Downloads/App-2.0.AppImage"
+  [ "$status" -eq 0 ]
+  [ -e "$APPS_DIR/App-2.0.AppImage" ]
+  [ -f "$old" ]
+  [ "$(stat -c '%a' -- "$old")" = "$mode" ]
+  [ "$(sha256sum -- "$old" | awk 'NR==1 { print $1 }')" = "$sum" ]
+  [[ $output == *"Left the app file in place: this launcher has no recorded checksum. Delete $old yourself if you no longer need it."* ]]
+}
+
+@test "install: --replace same name refuses when the payload has no recorded checksum" {
+  local mode sum launcher_sum source_sum icon_sum
+  make_appimage "$HOME/Downloads/App.AppImage" --name "Same App" --version "1.0"
+  omarchy-appimage-install "$HOME/Downloads/App.AppImage" >/dev/null
+  sed -i '/^X-AppImage-Payload-SHA256=/d' "$DESKTOP_DIR/Same App.desktop"
+  mode=$(stat -c '%a' -- "$APPS_DIR/App.AppImage")
+  sum=$(sha256sum -- "$APPS_DIR/App.AppImage" | awk 'NR==1 { print $1 }')
+  launcher_sum=$(sha256sum -- "$DESKTOP_DIR/Same App.desktop" | awk 'NR==1 { print $1 }')
+  icon_sum=$(sha256sum -- "$ICONS_DIR/same-app.png" | awk 'NR==1 { print $1 }')
+  make_appimage "$HOME/Downloads/App.AppImage" --name "Same App" --version "2.0"
+  source_sum=$(sha256sum -- "$HOME/Downloads/App.AppImage" | awk 'NR==1 { print $1 }')
+  run omarchy-appimage-install --replace "$HOME/Downloads/App.AppImage"
+  [ "$status" -eq 1 ]
+  [ -e "$HOME/Downloads/App.AppImage" ]
+  [ "$(sha256sum -- "$HOME/Downloads/App.AppImage" | awk 'NR==1 { print $1 }')" = "$source_sum" ]
+  [ "$(stat -c '%a' -- "$APPS_DIR/App.AppImage")" = "$mode" ]
+  [ "$(sha256sum -- "$APPS_DIR/App.AppImage" | awk 'NR==1 { print $1 }')" = "$sum" ]
+  [ "$(sha256sum -- "$DESKTOP_DIR/Same App.desktop" | awk 'NR==1 { print $1 }')" = "$launcher_sum" ]
+  [[ $output == *"Left the app file in place: this launcher has no recorded checksum. Delete $APPS_DIR/App.AppImage yourself if you no longer need it."* ]]
+  [[ $output == *"Delete $APPS_DIR/App.AppImage yourself, then install again."* ]]
+  [ -z "$(find "$APPS_DIR" -name '.payload.staging.*' -print -quit)" ]
+  [ "$(sha256sum -- "$ICONS_DIR/same-app.png" | awk 'NR==1 { print $1 }')" = "$icon_sum" ]
+  [ -z "$(desktop_key "$DESKTOP_DIR/Same App.desktop" X-AppImage-Payload-SHA256)" ]
+}
+
+@test "install: --replace same name refuses when the payload checksum is malformed" {
+  local mode sum launcher_sum source_sum
+  make_appimage "$HOME/Downloads/App.AppImage" --name "Same App" --version "1.0"
+  omarchy-appimage-install "$HOME/Downloads/App.AppImage" >/dev/null
+  sed -i 's|^X-AppImage-Payload-SHA256=.*|X-AppImage-Payload-SHA256=not-a-digest|' "$DESKTOP_DIR/Same App.desktop"
+  mode=$(stat -c '%a' -- "$APPS_DIR/App.AppImage")
+  sum=$(sha256sum -- "$APPS_DIR/App.AppImage" | awk 'NR==1 { print $1 }')
+  launcher_sum=$(sha256sum -- "$DESKTOP_DIR/Same App.desktop" | awk 'NR==1 { print $1 }')
+  make_appimage "$HOME/Downloads/App.AppImage" --name "Same App" --version "2.0"
+  source_sum=$(sha256sum -- "$HOME/Downloads/App.AppImage" | awk 'NR==1 { print $1 }')
+  run omarchy-appimage-install --replace "$HOME/Downloads/App.AppImage"
+  [ "$status" -eq 1 ]
+  [ -e "$HOME/Downloads/App.AppImage" ]
+  [ "$(sha256sum -- "$HOME/Downloads/App.AppImage" | awk 'NR==1 { print $1 }')" = "$source_sum" ]
+  [ "$(stat -c '%a' -- "$APPS_DIR/App.AppImage")" = "$mode" ]
+  [ "$(sha256sum -- "$APPS_DIR/App.AppImage" | awk 'NR==1 { print $1 }')" = "$sum" ]
+  [ "$(sha256sum -- "$DESKTOP_DIR/Same App.desktop" | awk 'NR==1 { print $1 }')" = "$launcher_sum" ]
+  [[ $output == *"Left the app file in place: this launcher has no recorded checksum. Delete $APPS_DIR/App.AppImage yourself if you no longer need it."* ]]
+  [[ $output == *"Delete $APPS_DIR/App.AppImage yourself, then install again."* ]]
+}
+
+# Runs the real ln, then drops read permission on a payload just linked from
+# staging. The pre-publish hash still sees the staging file. The post-publish
+# hash cannot open the published inode. This is a test stand-in, not a switch
+# in the installer.
+unreadable_after_publish_ln() {
+  local dir="$TESTROOT/hashfail-bin"
+  mkdir -p "$dir"
+  cat >"$dir/ln" <<'EOF'
+#!/bin/bash
+status=0
+/usr/bin/ln "$@" || status=$?
+if [[ $status -eq 0 ]]; then
+  staged=0
+  for arg in "$@"; do
+    case $arg in
+    *.payload.staging.*) staged=1 ;;
+    esac
+  done
+  if [[ $staged -eq 1 ]]; then
+    chmod 0 -- "${@: -1}"
+  fi
+fi
+exit "$status"
+EOF
+  chmod +x "$dir/ln"
+  printf '%s' "$dir"
+}
+
+@test "install: a failed payload checksum writes no launcher and keeps the original" {
+  local before dir
+  make_appimage "$HOME/Downloads/Foo.AppImage" --name "Foo" --version "1.0"
+  before=$(sha256sum -- "$HOME/Downloads/Foo.AppImage" | awk 'NR==1 { print $1 }')
+  dir=$(unreadable_after_publish_ln)
+  run env PATH="$dir:$PATH" omarchy-appimage-install "$HOME/Downloads/Foo.AppImage"
+  [ "$status" -eq 1 ]
+  [[ $output == *"Could not record a checksum of the published AppImage. The original was left in place."* ]]
+  [ -e "$HOME/Downloads/Foo.AppImage" ]
+  [ "$(sha256sum -- "$HOME/Downloads/Foo.AppImage" | awk 'NR==1 { print $1 }')" = "$before" ]
+  [ -e "$APPS_DIR/Foo.AppImage" ]
+  [ ! -L "$APPS_DIR/Foo.AppImage" ]
+  [ ! -e "$DESKTOP_DIR/Foo.desktop" ]
+  [ -z "$(find "$DESKTOP_DIR" -name '*.desktop' -print -quit)" ]
+  [ -z "$(find "$APPS_DIR" -name '.payload.staging.*' -print -quit)" ]
+}
+
+@test "install: the payload checksum cap covers a URL download and a large local file" {
+  local install_cap remove_cap
+  install_cap=$(sed -n 's/^CONTENT_ID_PAYLOAD_MAX=//p' "$REPO_ROOT/bin/omarchy-appimage-install")
+  remove_cap=$(sed -n 's/^CONTENT_ID_PAYLOAD_MAX=//p' "$REPO_ROOT/bin/omarchy-appimage-remove")
+  [ "$install_cap" = "68719476736" ]
+  [ "$remove_cap" = "$install_cap" ]
+  [ "$install_cap" -gt 524288000 ]
+  grep -q '^content_id_deadline()' "$REPO_ROOT/bin/omarchy-appimage-install"
+  grep -q '^content_id_deadline()' "$REPO_ROOT/bin/omarchy-appimage-remove"
+  grep -q '^content_id_deadline()' "$REPO_ROOT/bin/omarchy-appimage-open"
+  grep -q '60 + bytes / 8388608' "$REPO_ROOT/bin/omarchy-appimage-install"
+  grep -q '60 + bytes / 8388608' "$REPO_ROOT/bin/omarchy-appimage-remove"
+  grep -q '60 + bytes / 8388608' "$REPO_ROOT/bin/omarchy-appimage-open"
+  grep -q 'seconds > 8252' "$REPO_ROOT/bin/omarchy-appimage-install"
+  ! grep -q 'timeout 60 ' "$REPO_ROOT/bin/omarchy-appimage-install"
+  ! grep -q 'timeout 60 ' "$REPO_ROOT/bin/omarchy-appimage-remove"
+  ! grep -q 'timeout 60 ' "$REPO_ROOT/bin/omarchy-appimage-open"
 }

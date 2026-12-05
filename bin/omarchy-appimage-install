@@ -168,9 +168,12 @@ desktop_key_unescaped() {
 
 # 8 MiB. An icon larger than this is not hashed and is not deleted.
 CONTENT_ID_ICON_MAX=8388608
-# 8 GiB, above the URL download cap. A payload above this is not hashed, so
-# install records no payload checksum and removal keeps the pre-0.1.25 rule.
-CONTENT_ID_PAYLOAD_MAX=8589934592
+# 64 GiB. URL downloads stop at 500 MiB. A local file has no separate install
+# cap, so this is the largest payload install will hash. A bigger file is
+# refused before anything is written. Removal uses the same ceiling: a bigger
+# file does not match and is kept. Hashing without a ceiling would let a
+# substituted file hold the install lock for as long as the disk can be read.
+CONTENT_ID_PAYLOAD_MAX=68719476736
 CONTENT_DEV=""
 CONTENT_INO=""
 
@@ -180,16 +183,38 @@ digest_is_sha256() {
   [[ $1 =~ ^[0-9a-f]{64}$ ]]
 }
 
+# Seconds allowed to hash $1. Floor 60. One extra second per 8 MiB.
+# Ceiling 8252s is 60s plus the 64 GiB payload cap at 8 MiB/s, so a file
+# this plugin will hash is not killed on a slow disk. A stat failure keeps
+# the floor. The hash itself still opens with O_NOFOLLOW.
+# Duplicated in omarchy-appimage-remove and omarchy-appimage-open.
+# The three copies must stay in step.
+content_id_deadline() {
+  local path=$1 bytes="" seconds=60
+  if [[ -f $path && ! -L $path ]]; then
+    bytes=$(/usr/bin/stat -c '%s' -- "$path" 2>/dev/null || true)
+  fi
+  if [[ $bytes =~ ^[0-9]+$ ]]; then
+    seconds=$((60 + bytes / 8388608))
+    if ((seconds > 8252)); then
+      seconds=8252
+    fi
+  fi
+  printf '%s\n' "$seconds"
+}
+
 # Print "sha256 dev ino" for a regular file opened with O_NOFOLLOW.
 # $2 is the maximum size in bytes. A larger file is not read.
-# Status 1 is any other failure, including a symlink. The deadline is 60s.
+# Status 1 is any other failure, including a symlink. Status 2 is oversize.
+# The deadline scales with the file and has a hard ceiling.
 # Duplicated in omarchy-appimage-remove and omarchy-appimage-open.
 # The three copies must stay in step.
 content_id() {
-  local path=$1 max_bytes=$2
+  local path=$1 max_bytes=$2 deadline
   [[ $path == /* && $path != *$'\n'* && $path != *$'\r'* ]] || return 1
   [[ $max_bytes =~ ^[0-9]+$ ]] || return 1
-  /usr/bin/timeout 60 /usr/bin/python3 -I -S - "$path" "$max_bytes" <<'PY'
+  deadline=$(content_id_deadline "$path")
+  /usr/bin/timeout "$deadline" /usr/bin/python3 -I -S - "$path" "$max_bytes" <<'PY'
 import hashlib
 import os
 import stat
@@ -261,17 +286,61 @@ file_matches_digest() {
   CONTENT_INO=$ino
 }
 
-# 0 when $2 is empty (a launcher from before 0.1.25) or the file still
-# matches that checksum. A present checksum that does not match returns 1.
+# 0 only when $2 is 64 lowercase hex and the file still matches.
+# A missing or malformed checksum is not proof.
 # Duplicated in omarchy-appimage-remove; the two copies must stay in step.
 payload_still_ours() {
   local path=$1 digest=$2
   CONTENT_DEV=""
   CONTENT_INO=""
-  if [[ -z $digest ]]; then
-    return 0
-  fi
   file_matches_digest "$path" "$digest" "$CONTENT_ID_PAYLOAD_MAX"
+}
+
+# A CR or LF in $1 is left out of the sentence. The words otherwise stay exact.
+# Duplicated in omarchy-appimage-remove; the two copies must stay in step.
+say_payload_no_checksum() {
+  local path=$1
+  if [[ $path == *$'\n'* || $path == *$'\r'* ]]; then
+    printf '%s\n' "Left the app file in place: this launcher has no recorded checksum. Delete yourself if you no longer need it."
+  else
+    printf '%s\n' "Left the app file in place: this launcher has no recorded checksum. Delete ${path} yourself if you no longer need it."
+  fi
+}
+
+# Second line when a same-name update cannot prove the file already there.
+say_payload_delete_then_install() {
+  local path=$1
+  if [[ $path == *$'\n'* || $path == *$'\r'* ]]; then
+    printf '%s\n' "Delete yourself, then install again."
+  else
+    printf '%s\n' "Delete ${path} yourself, then install again."
+  fi
+}
+
+say_payload_changed() {
+  printf '%s\n' "Left the app file in place: it changed since install."
+}
+
+# Hash $1 into PAYLOAD_PRE_SHA. A failure prints a message and returns 1.
+# This does not publish and does not remove the caller's source.
+hash_payload_file() {
+  local path=$1 id="" sha="" status=0
+  PAYLOAD_PRE_SHA=""
+  id=$(content_id "$path" "$CONTENT_ID_PAYLOAD_MAX") || status=$?
+  if ((status == 2)); then
+    echo "This AppImage is too large to record a checksum. The original was left in place." >&2
+    return 1
+  fi
+  if ((status != 0)); then
+    echo "Could not record a checksum of the AppImage. The original was left in place." >&2
+    return 1
+  fi
+  read -r sha _ _ <<<"$id"
+  if ! digest_is_sha256 "$sha"; then
+    echo "Could not record a checksum of the AppImage. The original was left in place." >&2
+    return 1
+  fi
+  PAYLOAD_PRE_SHA=$sha
 }
 
 # 0 when this launcher names the payload. 2 when the file cannot be read.
@@ -620,8 +689,11 @@ announce_published() {
 # check is left as it is. -T so a directory at that name fails instead of
 # taking the copy inside itself. ln does not follow a symlink. mv -T is only
 # the authorized replace of this app's own payload, which already occupies
-# the name. After a successful link, clear STAGING before unlinking the
-# staging name: the two names are one inode, and cleanup must not rm it.
+# the name, and only when the recorded checksum still matches. After a
+# successful link, clear STAGING before unlinking the staging name: the two
+# names are one inode, and cleanup must not rm it.
+# Does not remove the user's source. The caller does that only after the
+# published digest matches the digest hashed here.
 publish_payload() {
   local staging_name may_replace_payload
   may_replace_payload=false
@@ -629,8 +701,10 @@ publish_payload() {
     may_replace_payload=true
   fi
 
+  PAYLOAD_PRE_SHA=""
   if [[ $SOURCE_FILE -ef $TARGET || $BYTE_MATCH == true ]]; then
-    echo "Already in place: $TARGET"
+    hash_payload_file "$TARGET" || exit 1
+    return 0
   elif [[ -L $TARGET || (-e $TARGET && $may_replace_payload == false) ]]; then
     refuse_payload_occupant
   elif [[ $may_replace_payload == true ]]; then
@@ -638,33 +712,38 @@ publish_payload() {
     if [[ -L $TARGET ]]; then
       refuse_payload_occupant
     fi
-    # The bytes at this path are replaced only when they are still the
-    # payload this launcher recorded. A missing checksum is a pre-0.1.25
-    # launcher: the authorized replace stands.
-    if [[ -n $OLD_PAYLOAD_SHA ]]; then
-      if ! payload_still_ours "$TARGET" "$OLD_PAYLOAD_SHA" \
-        || ! path_inode_is "$TARGET" "$CONTENT_DEV" "$CONTENT_INO"; then
-        if [[ $TARGET == *$'\n'* || $TARGET == *$'\r'* ]]; then
-          echo "Kept the previous payload: it changed since install"
-        else
-          echo "Kept the previous payload $TARGET: it changed since install"
-        fi
-        exit 1
-      fi
+    # No proof, or a checksum that does not match: refuse before the rename.
+    # The old launcher, the old file, and the source stay as they are.
+    if ! digest_is_sha256 "$OLD_PAYLOAD_SHA"; then
+      say_payload_no_checksum "$TARGET"
+      say_payload_delete_then_install "$TARGET"
+      exit 1
+    fi
+    if ! payload_still_ours "$TARGET" "$OLD_PAYLOAD_SHA" \
+      || ! path_inode_is "$TARGET" "$CONTENT_DEV" "$CONTENT_INO"; then
+      say_payload_changed
+      exit 1
+    fi
+    hash_payload_file "$STAGING" || exit 1
+    # Again, immediately before the replacing rename.
+    if [[ -L $TARGET ]] || ! payload_still_ours "$TARGET" "$OLD_PAYLOAD_SHA" \
+      || ! path_inode_is "$TARGET" "$CONTENT_DEV" "$CONTENT_INO"; then
+      say_payload_changed
+      exit 1
     fi
     if ! mv -T -- "$STAGING" "$TARGET"; then
       fail_publish
     fi
     STAGING=""
-    announce_published
   else
+    hash_payload_file "$STAGING" || exit 1
     staging_name=$STAGING
     if ln -T -- "$staging_name" "$TARGET"; then
       STAGING=""
       rm -f -- "$staging_name" || true
-      announce_published
     elif [[ -e $TARGET || -L $TARGET ]] && files_match "$SOURCE_FILE" "$TARGET"; then
-      echo "Already in place: $TARGET"
+      BYTE_MATCH=true
+      hash_payload_file "$TARGET" || exit 1
     elif [[ -e $TARGET || -L $TARGET ]]; then
       refuse_payload_occupant
     else
@@ -1684,6 +1763,20 @@ fi
 
 require_appimage "$SOURCE_FILE"
 
+# Inspect stays a preview and has no whole-file cap. A real install refuses a
+# file this plugin cannot checksum, before the copy, the extract, and publish.
+if [[ $INSPECT == false ]]; then
+  payload_bytes=$(/usr/bin/stat -c '%s' -- "$SOURCE_FILE" 2>/dev/null || true)
+  if [[ ! $payload_bytes =~ ^[0-9]+$ ]]; then
+    echo "Could not record a checksum of the AppImage. The original was left in place." >&2
+    exit 1
+  fi
+  if ((payload_bytes > CONTENT_ID_PAYLOAD_MAX)); then
+    echo "This AppImage is too large to record a checksum. The original was left in place." >&2
+    exit 1
+  fi
+fi
+
 # A URL download is not marked executable, and --appimage-extract does not run,
 # until the digest has matched and execution is confirmed. --inspect never runs
 # the file: it reads a type-2 desktop entry from the embedded squashfs.
@@ -1793,6 +1886,8 @@ require_plain_name "$APP_NAME"
 DESKTOP_FILE="$DESKTOP_DIR/$APP_NAME.desktop"
 OLD_PAYLOAD=""
 OLD_PAYLOAD_SHA=""
+PAYLOAD_SHA=""
+PAYLOAD_PRE_SHA=""
 OLD_ICON=""
 OLD_ICON_SHA=""
 OLD_VERSION=""
@@ -1915,16 +2010,30 @@ if [[ -f $TARGET && ! -L $TARGET ]]; then
   chmod +x -- "$TARGET"
 fi
 
-# Checksum of the published bytes. A file that cannot be hashed gets no key,
-# and removal of that payload keeps the pre-0.1.25 rule.
-PAYLOAD_SHA=""
-payload_id=""
-if [[ -f $TARGET && ! -L $TARGET ]]; then
-  payload_id=$(content_id "$TARGET" "$CONTENT_ID_PAYLOAD_MAX") || payload_id=""
-  read -r PAYLOAD_SHA _ _ <<<"$payload_id"
-  if ! digest_is_sha256 "$PAYLOAD_SHA"; then
-    PAYLOAD_SHA=""
+# The bytes now at TARGET must be the bytes hashed before publish. A mismatch
+# or a failed hash writes no launcher and does not remove the user's source.
+# A file already published stays where it is.
+post_status=0
+post_id=$(content_id "$TARGET" "$CONTENT_ID_PAYLOAD_MAX") || post_status=$?
+post_sha=""
+if ((post_status == 0)); then
+  read -r post_sha _ _ <<<"$post_id"
+fi
+if ((post_status != 0)) || ! digest_is_sha256 "$post_sha" || [[ $post_sha != "$PAYLOAD_PRE_SHA" ]]; then
+  if ((post_status == 2)); then
+    echo "This AppImage is too large to record a checksum. The original was left in place." >&2
+  else
+    echo "Could not record a checksum of the published AppImage. The original was left in place." >&2
   fi
+  exit 1
+fi
+PAYLOAD_SHA=$post_sha
+
+# The digest matches. Only now may the original be removed.
+if [[ $SOURCE_FILE -ef $TARGET || $BYTE_MATCH == true ]]; then
+  echo "Already in place: $TARGET"
+else
+  announce_published
 fi
 
 # --- icon ---
@@ -2025,9 +2134,7 @@ DESKTOP
   # The payload path, for removal and collision checks. Exec carries it too, but
   # only this key is ever read back.
   printf 'X-AppImage-Payload=%s\n' "$(desktop_string_escape "$TARGET")"
-  if digest_is_sha256 "$PAYLOAD_SHA"; then
-    printf 'X-AppImage-Payload-SHA256=%s\n' "$(desktop_string_escape "$PAYLOAD_SHA")"
-  fi
+  printf 'X-AppImage-Payload-SHA256=%s\n' "$(desktop_string_escape "$PAYLOAD_SHA")"
   # Only a file this install created or replaced, with the checksum of the
   # bytes just written. A kept or generic icon has no path and no checksum.
   if [[ -n $ICON_INSTALLED_PATH ]] && digest_is_sha256 "$ICON_INSTALLED_SHA"; then
@@ -2084,17 +2191,14 @@ if [[ $REPLACE == true && -n $OLD_PAYLOAD && $OLD_PAYLOAD != "$TARGET" ]] \
       echo "Kept the previous payload $OLD_PAYLOAD: $kept"
     fi
   elif [[ -f $OLD_PAYLOAD && ! -L $OLD_PAYLOAD ]]; then
-    if [[ -z $OLD_PAYLOAD_SHA ]]; then
-      rm -f -- "$OLD_PAYLOAD"
-      echo "Removed the previous payload $OLD_PAYLOAD"
+    if ! digest_is_sha256 "$OLD_PAYLOAD_SHA"; then
+      say_payload_no_checksum "$OLD_PAYLOAD"
     elif payload_still_ours "$OLD_PAYLOAD" "$OLD_PAYLOAD_SHA" \
       && path_inode_is "$OLD_PAYLOAD" "$CONTENT_DEV" "$CONTENT_INO"; then
       rm -f -- "$OLD_PAYLOAD"
       echo "Removed the previous payload $OLD_PAYLOAD"
-    elif [[ $OLD_PAYLOAD == *$'\n'* || $OLD_PAYLOAD == *$'\r'* ]]; then
-      echo "Kept the previous payload: it changed since install"
     else
-      echo "Kept the previous payload $OLD_PAYLOAD: it changed since install"
+      say_payload_changed
     fi
   else
     echo "Kept the previous payload: it is outside Applications"

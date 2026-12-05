@@ -86,7 +86,7 @@ const named = context.layoutEntry({ layout: { right: ["07dcolem.appimages"] } },
 assert(named === "07dcolem.appimages", "string entry")
 assert(context.openWithPanelEnabled(named) === false, "string entry is off")
 const manifest = JSON.parse(fs.readFileSync(process.argv[3], "utf8"))
-assert(manifest.version === "0.1.25", "version")
+assert(manifest.version === "0.1.26", "version")
 assert(manifest.barWidget.defaults.openWithPanel === false, "default")
 assert(manifest.barWidget.defaults.dropDuplicateLaunchers === false, "duplicates default")
 const duplicate = manifest.barWidget.schema.find((item) => item.key === "dropDuplicateLaunchers")
@@ -451,6 +451,8 @@ JS
   [ "$(stat -c '%a' -- "$MIME_PACKAGE")" = "$mode" ]
   [ "$(sha256sum -- "$MIME_PACKAGE" | awk 'NR==1 { print $1 }')" = "$sum" ]
   [ ! -e "$HANDLER" ]
+  [ ! -e "$STATE" ]
+  [[ $output == *"Left the file in place: it changed since install."* ]]
 }
 
 @test "association: --off leaves a handler whose bytes changed" {
@@ -469,16 +471,146 @@ JS
   [ "$(sha256sum -- "$HANDLER" | awk 'NR==1 { print $1 }')" = "$sum" ]
   grep -qx 'user-note' "$HANDLER"
   [ -z "$(mime_default)" ]
+  [ ! -e "$STATE" ]
+  [[ $output == *"Left the file in place: it changed since install."* ]]
 }
 
-@test "association: --off still removes a handler with no recorded checksum" {
+@test "association: --off keeps a handler with no recorded checksum" {
+  local mode sum
   write_mimeapps '[Default Applications]' 'application/vnd.appimage=kept.desktop'
   omarchy-appimage-open --on
   assert_handler_file
+  mode=$(stat -c '%a' -- "$HANDLER")
+  sum=$(sha256sum -- "$HANDLER" | awk 'NR==1 { print $1 }')
   jq 'del(.handlerSha)' "$STATE" >"$TESTROOT/state.json"
   mv -f -- "$TESTROOT/state.json" "$STATE"
   [ -z "$(jq -r '.handlerSha // ""' "$STATE")" ]
-  omarchy-appimage-open --off
+  run omarchy-appimage-open --off
+  [ "$status" -eq 0 ]
+  [ -f "$HANDLER" ]
+  [ "$(stat -c '%a' -- "$HANDLER")" = "$mode" ]
+  [ "$(sha256sum -- "$HANDLER" | awk 'NR==1 { print $1 }')" = "$sum" ]
+  [ "$(mime_default)" = "kept.desktop" ]
+  [ ! -e "$STATE" ]
+  [[ $output == *"Left the file in place: no recorded checksum. Delete $HANDLER yourself if you no longer need it."* ]]
+}
+
+@test "association: --off keeps a handler whose checksum is malformed" {
+  local mode sum
+  write_mimeapps '[Default Applications]' 'application/vnd.appimage=kept.desktop'
+  omarchy-appimage-open --on
+  assert_handler_file
+  mode=$(stat -c '%a' -- "$HANDLER")
+  sum=$(sha256sum -- "$HANDLER" | awk 'NR==1 { print $1 }')
+  jq '.handlerSha = "ABCD"' "$STATE" >"$TESTROOT/state.json"
+  mv -f -- "$TESTROOT/state.json" "$STATE"
+  run omarchy-appimage-open --off
+  [ "$status" -eq 0 ]
+  [ -f "$HANDLER" ]
+  [ "$(stat -c '%a' -- "$HANDLER")" = "$mode" ]
+  [ "$(sha256sum -- "$HANDLER" | awk 'NR==1 { print $1 }')" = "$sum" ]
+  [ "$(mime_default)" = "kept.desktop" ]
+  [ ! -e "$STATE" ]
+  [[ $output == *"Left the file in place: no recorded checksum. Delete $HANDLER yourself if you no longer need it."* ]]
+}
+
+@test "association: --off keeps a mime package with no recorded checksum" {
+  local mode sum
+  export XDG_DATA_DIRS="$TESTROOT/empty-share"
+  mkdir -p "$XDG_DATA_DIRS"
+  write_mimeapps '[Default Applications]' 'application/vnd.appimage=kept.desktop'
+  omarchy-appimage-open --on
+  [ -f "$MIME_PACKAGE" ]
+  assert_handler_file
+  mode=$(stat -c '%a' -- "$MIME_PACKAGE")
+  sum=$(sha256sum -- "$MIME_PACKAGE" | awk 'NR==1 { print $1 }')
+  jq 'del(.mimeSha)' "$STATE" >"$TESTROOT/state.json"
+  mv -f -- "$TESTROOT/state.json" "$STATE"
+  [ -z "$(jq -r '.mimeSha // ""' "$STATE")" ]
+  run omarchy-appimage-open --off
+  [ "$status" -eq 0 ]
+  [ -f "$MIME_PACKAGE" ]
+  [ "$(stat -c '%a' -- "$MIME_PACKAGE")" = "$mode" ]
+  [ "$(sha256sum -- "$MIME_PACKAGE" | awk 'NR==1 { print $1 }')" = "$sum" ]
   [ ! -e "$HANDLER" ]
   [ "$(mime_default)" = "kept.desktop" ]
+  [ ! -e "$STATE" ]
+  [[ $output == *"Left the file in place: no recorded checksum. Delete $MIME_PACKAGE yourself if you no longer need it."* ]]
+  [[ $output != *"it changed since install."* ]]
+}
+
+@test "association: --off keeps a mime package whose checksum is malformed" {
+  local mode sum
+  export XDG_DATA_DIRS="$TESTROOT/empty-share"
+  mkdir -p "$XDG_DATA_DIRS"
+  write_mimeapps '[Default Applications]' 'application/vnd.appimage=kept.desktop'
+  omarchy-appimage-open --on
+  [ -f "$MIME_PACKAGE" ]
+  mode=$(stat -c '%a' -- "$MIME_PACKAGE")
+  sum=$(sha256sum -- "$MIME_PACKAGE" | awk 'NR==1 { print $1 }')
+  jq '.mimeSha = "abcd"' "$STATE" >"$TESTROOT/state.json"
+  mv -f -- "$TESTROOT/state.json" "$STATE"
+  run omarchy-appimage-open --off
+  [ "$status" -eq 0 ]
+  [ -f "$MIME_PACKAGE" ]
+  [ "$(stat -c '%a' -- "$MIME_PACKAGE")" = "$mode" ]
+  [ "$(sha256sum -- "$MIME_PACKAGE" | awk 'NR==1 { print $1 }')" = "$sum" ]
+  [ ! -e "$HANDLER" ]
+  [ "$(mime_default)" = "kept.desktop" ]
+  [ ! -e "$STATE" ]
+  [[ $output == *"Left the file in place: no recorded checksum. Delete $MIME_PACKAGE yourself if you no longer need it."* ]]
+}
+
+# Runs the real ln, then drops read permission on one published path so the
+# checksum of those bytes cannot be opened. Not a switch in the association script.
+drop_read_on_ln() {
+  local match="$1" dir="$TESTROOT/open-hashfail-bin"
+  mkdir -p "$dir"
+  cat >"$dir/ln" <<EOF
+#!/bin/bash
+status=0
+/usr/bin/ln "\$@" || status=\$?
+if [[ \$status -eq 0 ]]; then
+  dest="\${@: -1}"
+  case "\$dest" in
+  "$match") chmod 0 -- "\$dest" ;;
+  esac
+fi
+exit "\$status"
+EOF
+  chmod +x "$dir/ln"
+  printf '%s' "$dir"
+}
+
+@test "association: --on stops when the handler checksum cannot be recorded" {
+  local dir
+  write_mimeapps '[Default Applications]' 'application/vnd.appimage=kept.desktop'
+  dir=$(drop_read_on_ln "$HANDLER")
+  run env PATH="$dir:$PATH" omarchy-appimage-open --on
+  [ "$status" -eq 1 ]
+  [[ $output == *"Could not record a checksum of the handler."* ]]
+  [ -e "$HANDLER" ]
+  [ ! -e "$STATE" ]
+  [ "$(mime_default)" = "kept.desktop" ]
+  run omarchy-appimage-open --off
+  [ "$status" -eq 0 ]
+  [ -e "$HANDLER" ]
+}
+
+@test "association: --on stops when the mime package checksum cannot be recorded" {
+  local dir
+  export XDG_DATA_DIRS="$TESTROOT/empty-share"
+  mkdir -p "$XDG_DATA_DIRS"
+  write_mimeapps '[Default Applications]' 'text/plain=editor.desktop'
+  dir=$(drop_read_on_ln "$MIME_PACKAGE")
+  run env PATH="$dir:$PATH" omarchy-appimage-open --on
+  [ "$status" -eq 1 ]
+  [[ $output == *"Could not record a checksum of the mime package."* ]]
+  [ -e "$MIME_PACKAGE" ]
+  [ ! -e "$HANDLER" ]
+  [ ! -e "$STATE" ]
+  [ -z "$(mime_default)" ]
+  run omarchy-appimage-open --off
+  [ "$status" -eq 0 ]
+  [ -e "$MIME_PACKAGE" ]
 }

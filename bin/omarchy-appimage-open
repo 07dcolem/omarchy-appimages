@@ -316,16 +316,38 @@ digest_is_sha256() {
   [[ $1 =~ ^[0-9a-f]{64}$ ]]
 }
 
+# Seconds allowed to hash $1. Floor 60. One extra second per 8 MiB.
+# Ceiling 8252s is 60s plus the 64 GiB payload cap at 8 MiB/s, so a file
+# this plugin will hash is not killed on a slow disk. A stat failure keeps
+# the floor. The hash itself still opens with O_NOFOLLOW.
+# Duplicated in omarchy-appimage-install and omarchy-appimage-remove.
+# The three copies must stay in step.
+content_id_deadline() {
+  local path=$1 bytes="" seconds=60
+  if [[ -f $path && ! -L $path ]]; then
+    bytes=$(/usr/bin/stat -c '%s' -- "$path" 2>/dev/null || true)
+  fi
+  if [[ $bytes =~ ^[0-9]+$ ]]; then
+    seconds=$((60 + bytes / 8388608))
+    if ((seconds > 8252)); then
+      seconds=8252
+    fi
+  fi
+  printf '%s\n' "$seconds"
+}
+
 # Print "sha256 dev ino" for a regular file opened with O_NOFOLLOW.
 # $2 is the maximum size in bytes. A larger file is not read.
-# Status 1 is any other failure, including a symlink. The deadline is 60s.
+# Status 1 is any other failure, including a symlink. Status 2 is oversize.
+# The deadline scales with the file and has a hard ceiling.
 # Duplicated in omarchy-appimage-install and omarchy-appimage-remove.
 # The three copies must stay in step.
 content_id() {
-  local path=$1 max_bytes=$2
+  local path=$1 max_bytes=$2 deadline
   [[ $path == /* && $path != *$'\n'* && $path != *$'\r'* ]] || return 1
   [[ $max_bytes =~ ^[0-9]+$ ]] || return 1
-  /usr/bin/timeout 60 /usr/bin/python3 -I -S - "$path" "$max_bytes" <<'PY'
+  deadline=$(content_id_deadline "$path")
+  /usr/bin/timeout "$deadline" /usr/bin/python3 -I -S - "$path" "$max_bytes" <<'PY'
 import hashlib
 import os
 import stat
@@ -380,6 +402,29 @@ path_inode_is() {
   [[ $info == "$dev $ino" ]]
 }
 
+# Print the sha256 of a regular file, or return 1. Does not follow a symlink.
+hashed_file() {
+  local path=$1 id="" sha=""
+  id=$(content_id "$path" "$CONTENT_ID_ICON_MAX") || return 1
+  read -r sha _ _ <<<"$id"
+  digest_is_sha256 "$sha" || return 1
+  printf '%s' "$sha"
+}
+
+# A CR or LF in $1 is left out of the sentence.
+say_left_unchecksummed() {
+  local path=$1
+  if [[ $path == *$'\n'* || $path == *$'\r'* ]]; then
+    printf '%s\n' "Left the file in place: no recorded checksum. Delete yourself if you no longer need it."
+  else
+    printf '%s\n' "Left the file in place: no recorded checksum. Delete ${path} yourself if you no longer need it."
+  fi
+}
+
+say_left_changed() {
+  printf '%s\n' "Left the file in place: it changed since install."
+}
+
 read_state_field() {
   local key=$1 file raw
   file=$(state_file)
@@ -431,20 +476,35 @@ refresh_mime_database() {
 }
 
 install_mime_package_if_needed() {
-  local package body id sha
+  local package body dir tmp pre sha old_umask
   MIME_ADDED=
   MIME_SHA=
   mime_type_known && return 0
   package=$(mime_package_file)
   if [[ ! -e $package ]]; then
     body=$(mime_package_body)
+    dir=$(dirname -- "$package")
+    [[ -L $dir ]] && die "refusing a symlink at $dir"
+    mkdir -p -- "$dir"
+    [[ -d $dir && ! -L $dir ]] || die "could not prepare $dir"
+    # Hash the bytes we are about to publish. A failure publishes nothing.
+    old_umask=$(umask)
+    umask 077
+    tmp=$(mktemp -p "$dir" ".mime-proof.XXXXXXXXXX")
+    umask "$old_umask"
+    printf '%s\n' "$body" >"$tmp"
+    pre=$(hashed_file "$tmp") || {
+      rm -f -- "$tmp"
+      die "Could not record a checksum of the mime package. Nothing was changed."
+    }
+    rm -f -- "$tmp"
     atomic_install "$package" 644 "$body"
-    id=$(content_id "$package" "$CONTENT_ID_ICON_MAX") || id=""
-    read -r sha _ _ <<<"$id"
-    if digest_is_sha256 "$sha"; then
-      MIME_ADDED=1
-      MIME_SHA=$sha
+    sha=$(hashed_file "$package") || die "Could not record a checksum of the mime package."
+    if [[ $sha != "$pre" ]]; then
+      die "Could not record a checksum of the mime package."
     fi
+    MIME_ADDED=1
+    MIME_SHA=$sha
   fi
   # A package that was already at this path is not ours. Refresh the database
   # either way, and leave a file we did not write for the owner to remove.
@@ -458,14 +518,27 @@ remove_mime_package_if_ours() {
   sha=$(read_state_field mimeSha)
   package=$(mime_package_file)
   [[ -e $package ]] || return 0
+  # A symlink is not the file we wrote. Leave it, including its target.
   [[ -f $package && ! -L $package ]] || return 0
-  digest_is_sha256 "$sha" || return 0
-  id=$(content_id "$package" "$CONTENT_ID_ICON_MAX") || return 0
+  if ! digest_is_sha256 "$sha"; then
+    say_left_unchecksummed "$package"
+    return 0
+  fi
+  id=$(content_id "$package" "$CONTENT_ID_ICON_MAX") || {
+    say_left_changed
+    return 0
+  }
   read -r got dev ino <<<"$id"
-  [[ $got == "$sha" ]] || return 0
+  if [[ $got != "$sha" ]]; then
+    say_left_changed
+    return 0
+  fi
   # Re-check immediately before the delete. A symlink or a replaced inode is not ours.
   [[ -f $package && ! -L $package ]] || return 0
-  path_inode_is "$package" "$dev" "$ino" || return 0
+  path_inode_is "$package" "$dev" "$ino" || {
+    say_left_changed
+    return 0
+  }
   rm -f -- "$package"
   refresh_mime_database
 }
@@ -488,15 +561,30 @@ DESKTOP
 }
 
 write_handler() {
-  local file id sha
+  local file dir tmp pre sha body old_umask
   file=$(desktop_file)
-  atomic_install "$file" 644 "$(handler_body)"
-  HANDLER_SHA=""
-  id=$(content_id "$file" "$CONTENT_ID_ICON_MAX") || id=""
-  read -r sha _ _ <<<"$id"
-  if digest_is_sha256 "$sha"; then
-    HANDLER_SHA=$sha
+  body=$(handler_body)
+  dir=$(dirname -- "$file")
+  [[ -L $dir ]] && die "refusing a symlink at $dir"
+  mkdir -p -- "$dir"
+  [[ -d $dir && ! -L $dir ]] || die "could not prepare $dir"
+  # Hash the bytes we are about to publish. A failure leaves the destination.
+  old_umask=$(umask)
+  umask 077
+  tmp=$(mktemp -p "$dir" ".handler-proof.XXXXXXXXXX")
+  umask "$old_umask"
+  printf '%s\n' "$body" >"$tmp"
+  pre=$(hashed_file "$tmp") || {
+    rm -f -- "$tmp"
+    die "Could not record a checksum of the handler. Nothing was changed."
+  }
+  rm -f -- "$tmp"
+  atomic_install "$file" 644 "$body"
+  sha=$(hashed_file "$file") || die "Could not record a checksum of the handler."
+  if [[ $sha != "$pre" ]]; then
+    die "Could not record a checksum of the handler."
   fi
+  HANDLER_SHA=$sha
 }
 
 handler_is_ours() {
@@ -519,21 +607,27 @@ remove_handler() {
   [[ -L $file ]] && die "refusing a symlink at $file"
   handler_is_ours "$file" || return 0
   sha=$(read_state_field handlerSha)
-  # A checksum from 0.1.25 onward. Older state has none: the marker check
-  # above is the whole ownership test, so --off still removes that handler.
-  if [[ -n $sha ]]; then
-    digest_is_sha256 "$sha" || return 0
-    id=$(content_id "$file" "$CONTENT_ID_ICON_MAX") || return 0
-    read -r got dev ino <<<"$id"
-    [[ $got == "$sha" ]] || return 0
-    handler_is_ours "$file" || return 0
-    [[ -f $file && ! -L $file ]] || return 0
-    path_inode_is "$file" "$dev" "$ino" || return 0
-    rm -f -- "$file"
+  # No recorded proof means keep. A missing or malformed checksum is not ours
+  # to delete. The caller still restores the saved default and clears state.
+  if ! digest_is_sha256 "$sha"; then
+    say_left_unchecksummed "$file"
     return 0
   fi
-  [[ -f $file && ! -L $file ]] || return 0
+  id=$(content_id "$file" "$CONTENT_ID_ICON_MAX") || {
+    say_left_changed
+    return 0
+  }
+  read -r got dev ino <<<"$id"
+  if [[ $got != "$sha" ]]; then
+    say_left_changed
+    return 0
+  fi
   handler_is_ours "$file" || return 0
+  [[ -f $file && ! -L $file ]] || return 0
+  path_inode_is "$file" "$dev" "$ino" || {
+    say_left_changed
+    return 0
+  }
   rm -f -- "$file"
 }
 

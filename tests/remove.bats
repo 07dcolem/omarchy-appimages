@@ -695,17 +695,38 @@ restore_launcher_modes() {
   [ -f "$APPS_DIR/Foo.AppImage" ]
   [ "$(stat -c '%a' -- "$APPS_DIR/Foo.AppImage")" = "$mode" ]
   [ "$(sha256sum -- "$APPS_DIR/Foo.AppImage" | awk 'NR==1 { print $1 }')" = "$sum" ]
-  [[ $output == *"Kept the previous payload $APPS_DIR/Foo.AppImage: it changed since install"* ]]
+  [[ $output == *"Left the app file in place: it changed since install."* ]]
 }
 
-@test "remove: a launcher with no payload checksum still deletes the payload" {
+@test "remove: a launcher with no payload checksum keeps the payload" {
+  local mode sum
   install_fixture Foo.AppImage "Foo"
   sed -i '/^X-AppImage-Payload-SHA256=/d' "$DESKTOP_DIR/Foo.desktop"
   [ -n "$(desktop_key "$DESKTOP_DIR/Foo.desktop" X-AppImage-Payload)" ]
   [ -z "$(desktop_key "$DESKTOP_DIR/Foo.desktop" X-AppImage-Payload-SHA256)" ]
+  mode=$(stat -c '%a' -- "$APPS_DIR/Foo.AppImage")
+  sum=$(sha256sum -- "$APPS_DIR/Foo.AppImage" | awk 'NR==1 { print $1 }')
   run omarchy-appimage-remove "Foo"
   [ "$status" -eq 0 ]
   [ ! -e "$DESKTOP_DIR/Foo.desktop" ]
-  [ ! -e "$APPS_DIR/Foo.AppImage" ]
+  [ -f "$APPS_DIR/Foo.AppImage" ]
+  [ "$(stat -c '%a' -- "$APPS_DIR/Foo.AppImage")" = "$mode" ]
+  [ "$(sha256sum -- "$APPS_DIR/Foo.AppImage" | awk 'NR==1 { print $1 }')" = "$sum" ]
+  [[ $output == *"Left the app file in place: this launcher has no recorded checksum. Delete $APPS_DIR/Foo.AppImage yourself if you no longer need it."* ]]
   [[ $output != *"it changed since install"* ]]
+}
+
+@test "remove: a launcher with a malformed payload checksum keeps the payload" {
+  local mode sum
+  install_fixture Foo.AppImage "Foo"
+  sed -i 's|^X-AppImage-Payload-SHA256=.*|X-AppImage-Payload-SHA256=ABCD|' "$DESKTOP_DIR/Foo.desktop"
+  mode=$(stat -c '%a' -- "$APPS_DIR/Foo.AppImage")
+  sum=$(sha256sum -- "$APPS_DIR/Foo.AppImage" | awk 'NR==1 { print $1 }')
+  run omarchy-appimage-remove "Foo"
+  [ "$status" -eq 0 ]
+  [ ! -e "$DESKTOP_DIR/Foo.desktop" ]
+  [ -f "$APPS_DIR/Foo.AppImage" ]
+  [ "$(stat -c '%a' -- "$APPS_DIR/Foo.AppImage")" = "$mode" ]
+  [ "$(sha256sum -- "$APPS_DIR/Foo.AppImage" | awk 'NR==1 { print $1 }')" = "$sum" ]
+  [[ $output == *"Left the app file in place: this launcher has no recorded checksum. Delete $APPS_DIR/Foo.AppImage yourself if you no longer need it."* ]]
 }

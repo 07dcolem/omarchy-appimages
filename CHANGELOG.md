@@ -5,6 +5,19 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.1.26 - 2026-12-05
+
+### Fixed
+
+- Replacing or removing an AppImage keeps a payload that has no recorded checksum, or a checksum that is not 64 lowercase hex digits, and says to delete that file yourself. A payload is deleted only when the recorded checksum still matches.
+- Install records a checksum of the payload it publishes. If that checksum cannot be recorded, install stops, writes no launcher and no icon keys, and leaves the original file in place.
+- Turning the AppImage association off keeps the handler and the mime package when they have no recorded checksum. Turning it on records a checksum of the handler and the mime package it writes, and stops if that checksum cannot be recorded.
+
+### Changed
+
+- A same-name update of an install that has no recorded checksum is refused. The message says to delete the file yourself and install again. An update that uses a different filename still installs and leaves the old file in place.
+- Plugin version is 0.1.26.
+
 ## 0.1.25 - 2026-12-05
 
 ### Fixed
