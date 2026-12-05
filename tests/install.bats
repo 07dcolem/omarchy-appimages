@@ -803,12 +803,15 @@ inspect_json() {
 }
 
 @test "install: --inspect of the installed payload reports sameFile" {
+  local before
   make_appimage "$HOME/Downloads/App.AppImage" --name "Same App" --version "1.0"
   omarchy-appimage-install "$HOME/Downloads/App.AppImage"
 
+  before=$(sha256sum -- "$DESKTOP_DIR/Same App.desktop" | awk 'NR==1 { print $1 }')
   run omarchy-appimage-install --inspect "$APPS_DIR/App.AppImage"
   [ "$status" -eq 0 ]
   [ "$(desktop_key "$DESKTOP_DIR/Same App.desktop" X-AppImage-Version)" = "1.0" ]
+  [ "$(sha256sum -- "$DESKTOP_DIR/Same App.desktop" | awk 'NR==1 { print $1 }')" = "$before" ]
 
   json=$(inspect_json)
   jq -e --arg path "$APPS_DIR/App.AppImage" \
@@ -2128,6 +2131,7 @@ EOF
   [ "$(readlink "$ICONS_DIR/foo.png")" = "$target" ]
   [ "$(desktop_key "$DESKTOP_DIR/Foo.desktop" Icon)" = "application-x-executable" ]
   [ -z "$(desktop_key "$DESKTOP_DIR/Foo.desktop" X-AppImage-Icon)" ]
+  [ -z "$(desktop_key "$DESKTOP_DIR/Foo.desktop" X-AppImage-Icon-SHA256)" ]
   [[ $output == *"Kept the existing icon named foo; using a generic one."* ]]
   [[ $output == *"Left the icon in place: it is outside the icon directory"* ]]
 }
@@ -2308,6 +2312,7 @@ restore_launcher_modes() {
   [ "$status" -eq 0 ]
   [ "$(desktop_key "$DESKTOP_DIR/Foo.desktop" Icon)" = "application-x-executable" ]
   [ -z "$(desktop_key "$DESKTOP_DIR/Foo.desktop" X-AppImage-Icon)" ]
+  [ -z "$(desktop_key "$DESKTOP_DIR/Foo.desktop" X-AppImage-Icon-SHA256)" ]
   [ "$(stat -c '%a' -- "$ICONS_DIR/foo.png")" = "$mode" ]
   [ "$(sha256sum -- "$ICONS_DIR/foo.png" | awk 'NR==1 { print $1 }')" = "$sum" ]
 
@@ -2316,6 +2321,7 @@ restore_launcher_modes() {
   [ "$status" -eq 0 ]
   [ "$(desktop_key "$DESKTOP_DIR/Foo.desktop" X-AppImage-Version)" = "2.0" ]
   [ -z "$(desktop_key "$DESKTOP_DIR/Foo.desktop" X-AppImage-Icon)" ]
+  [ -z "$(desktop_key "$DESKTOP_DIR/Foo.desktop" X-AppImage-Icon-SHA256)" ]
   [ "$(desktop_key "$DESKTOP_DIR/Foo.desktop" Icon)" = "application-x-executable" ]
   [ "$(stat -c '%a' -- "$ICONS_DIR/foo.png")" = "$mode" ]
   [ "$(sha256sum -- "$ICONS_DIR/foo.png" | awk 'NR==1 { print $1 }')" = "$sum" ]
@@ -2352,6 +2358,7 @@ restore_launcher_modes() {
   [ "$status" -eq 0 ]
   [ "$(desktop_key "$DESKTOP_DIR/Foo.desktop" Icon)" = "application-x-executable" ]
   [ -z "$(desktop_key "$DESKTOP_DIR/Foo.desktop" X-AppImage-Icon)" ]
+  [ -z "$(desktop_key "$DESKTOP_DIR/Foo.desktop" X-AppImage-Icon-SHA256)" ]
   printf 'decoy-icon\n' >"$ICONS_DIR/foo.png"
   chmod 640 "$ICONS_DIR/foo.png"
   mode=$(stat -c '%a' -- "$ICONS_DIR/foo.png")
@@ -2361,6 +2368,7 @@ restore_launcher_modes() {
   run omarchy-appimage-install --replace "$HOME/Downloads/Foo.AppImage"
   [ "$status" -eq 0 ]
   [ -z "$(desktop_key "$DESKTOP_DIR/Foo.desktop" X-AppImage-Icon)" ]
+  [ -z "$(desktop_key "$DESKTOP_DIR/Foo.desktop" X-AppImage-Icon-SHA256)" ]
   [ "$(stat -c '%a' -- "$ICONS_DIR/foo.png")" = "$mode" ]
   [ "$(sha256sum -- "$ICONS_DIR/foo.png" | awk 'NR==1 { print $1 }')" = "$sum" ]
 
@@ -2410,5 +2418,95 @@ restore_launcher_modes() {
   [ "$(sha256sum -- "$ICONS_DIR/foo.png" | awk 'NR==1 { print $1 }')" = "$kept_sum" ]
   [ "$(desktop_key "$DESKTOP_DIR/Foo.desktop" Icon)" = "application-x-executable" ]
   [ -z "$(desktop_key "$DESKTOP_DIR/Foo.desktop" X-AppImage-Icon)" ]
+  [ -z "$(desktop_key "$DESKTOP_DIR/Foo.desktop" X-AppImage-Icon-SHA256)" ]
   [[ $output == *"Left the icon in place: it is outside the icon directory"* ]]
+}
+
+@test "install: --replace leaves an icon whose bytes changed" {
+  local icon mode sum
+  make_appimage "$HOME/Downloads/Foo.AppImage" --name "Foo" --version "1.0"
+  omarchy-appimage-install "$HOME/Downloads/Foo.AppImage" >/dev/null
+  icon="$ICONS_DIR/foo.png"
+  printf 'user-replaced-icon\n' >"$icon"
+  chmod 640 "$icon"
+  mode=$(stat -c '%a' -- "$icon")
+  sum=$(sha256sum -- "$icon" | awk 'NR==1 { print $1 }')
+  make_appimage "$HOME/Downloads/Foo.AppImage" --name "Foo" --version "2.0"
+  run omarchy-appimage-install --replace "$HOME/Downloads/Foo.AppImage"
+  [ "$status" -eq 0 ]
+  [ -f "$icon" ]
+  [ ! -L "$icon" ]
+  [ "$(stat -c '%a' -- "$icon")" = "$mode" ]
+  [ "$(sha256sum -- "$icon" | awk 'NR==1 { print $1 }')" = "$sum" ]
+  [ "$(cat "$icon")" = "user-replaced-icon" ]
+  [[ $output == *"Left the icon in place: it changed since install."* ]]
+}
+
+@test "install: --replace leaves an icon that has no recorded checksum" {
+  local icon mode sum
+  make_appimage "$HOME/Downloads/Foo.AppImage" --name "Foo" --version "1.0"
+  omarchy-appimage-install "$HOME/Downloads/Foo.AppImage" >/dev/null
+  icon="$ICONS_DIR/foo.png"
+  sed -i '/^X-AppImage-Icon-SHA256=/d' "$DESKTOP_DIR/Foo.desktop"
+  [ -n "$(desktop_key "$DESKTOP_DIR/Foo.desktop" X-AppImage-Icon)" ]
+  [ -z "$(desktop_key "$DESKTOP_DIR/Foo.desktop" X-AppImage-Icon-SHA256)" ]
+  mode=$(stat -c '%a' -- "$icon")
+  sum=$(sha256sum -- "$icon" | awk 'NR==1 { print $1 }')
+  make_appimage "$HOME/Downloads/Foo.AppImage" --name "Foo" --version "2.0"
+  run omarchy-appimage-install --replace "$HOME/Downloads/Foo.AppImage"
+  [ "$status" -eq 0 ]
+  [ "$(stat -c '%a' -- "$icon")" = "$mode" ]
+  [ "$(sha256sum -- "$icon" | awk 'NR==1 { print $1 }')" = "$sum" ]
+  [[ $output == *"Left the icon in place: this launcher has no recorded checksum."* ]]
+}
+
+@test "install: --replace leaves an icon whose recorded checksum is malformed" {
+  local icon mode sum
+  make_appimage "$HOME/Downloads/Foo.AppImage" --name "Foo" --version "1.0"
+  omarchy-appimage-install "$HOME/Downloads/Foo.AppImage" >/dev/null
+  icon="$ICONS_DIR/foo.png"
+  sed -i 's|^X-AppImage-Icon-SHA256=.*|X-AppImage-Icon-SHA256=abcd|' "$DESKTOP_DIR/Foo.desktop"
+  mode=$(stat -c '%a' -- "$icon")
+  sum=$(sha256sum -- "$icon" | awk 'NR==1 { print $1 }')
+  make_appimage "$HOME/Downloads/Foo.AppImage" --name "Foo" --version "2.0"
+  run omarchy-appimage-install --replace "$HOME/Downloads/Foo.AppImage"
+  [ "$status" -eq 0 ]
+  [ "$(stat -c '%a' -- "$icon")" = "$mode" ]
+  [ "$(sha256sum -- "$icon" | awk 'NR==1 { print $1 }')" = "$sum" ]
+  [[ $output == *"Left the icon in place: this launcher has no recorded checksum."* ]]
+}
+
+@test "install: --replace keeps a payload whose bytes changed" {
+  local old mode sum
+  make_appimage "$HOME/Downloads/App-1.0.AppImage" --name "Same App" --version "1.0"
+  omarchy-appimage-install "$HOME/Downloads/App-1.0.AppImage" >/dev/null
+  old="$APPS_DIR/App-1.0.AppImage"
+  printf 'changed-payload\n' >>"$old"
+  mode=$(stat -c '%a' -- "$old")
+  sum=$(sha256sum -- "$old" | awk 'NR==1 { print $1 }')
+  make_appimage "$HOME/Downloads/App-2.0.AppImage" --name "Same App" --version "2.0"
+  run omarchy-appimage-install --replace "$HOME/Downloads/App-2.0.AppImage"
+  [ "$status" -eq 0 ]
+  [ -e "$APPS_DIR/App-2.0.AppImage" ]
+  [ -f "$old" ]
+  [ "$(stat -c '%a' -- "$old")" = "$mode" ]
+  [ "$(sha256sum -- "$old" | awk 'NR==1 { print $1 }')" = "$sum" ]
+  [[ $output == *"Kept the previous payload $old: it changed since install"* ]]
+}
+
+@test "install: --replace does not overwrite a same-path payload whose bytes changed" {
+  local mode sum
+  make_appimage "$HOME/Downloads/App.AppImage" --name "Same App" --version "1.0"
+  omarchy-appimage-install "$HOME/Downloads/App.AppImage" >/dev/null
+  printf 'changed-payload\n' >>"$APPS_DIR/App.AppImage"
+  mode=$(stat -c '%a' -- "$APPS_DIR/App.AppImage")
+  sum=$(sha256sum -- "$APPS_DIR/App.AppImage" | awk 'NR==1 { print $1 }')
+  make_appimage "$HOME/Downloads/App.AppImage" --name "Same App" --version "2.0"
+  run omarchy-appimage-install --replace "$HOME/Downloads/App.AppImage"
+  [ "$status" -ne 0 ]
+  [ -e "$HOME/Downloads/App.AppImage" ]
+  [ "$(stat -c '%a' -- "$APPS_DIR/App.AppImage")" = "$mode" ]
+  [ "$(sha256sum -- "$APPS_DIR/App.AppImage" | awk 'NR==1 { print $1 }')" = "$sum" ]
+  [ "$(desktop_key "$DESKTOP_DIR/Same App.desktop" X-AppImage-Version)" = "1.0" ]
+  [[ $output == *"Kept the previous payload $APPS_DIR/App.AppImage: it changed since install"* ]]
 }

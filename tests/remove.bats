@@ -158,8 +158,15 @@ EOF
 }
 
 @test "remove: deletes launcher, icon and payload together" {
+  local icon_sha payload_sha
   install_fixture Foo.AppImage "Foo"
   [ "$(desktop_key "$DESKTOP_DIR/Foo.desktop" X-AppImage-Icon)" = "$ICONS_DIR/foo.png" ]
+  icon_sha=$(desktop_key "$DESKTOP_DIR/Foo.desktop" X-AppImage-Icon-SHA256)
+  payload_sha=$(desktop_key "$DESKTOP_DIR/Foo.desktop" X-AppImage-Payload-SHA256)
+  [[ $icon_sha =~ ^[0-9a-f]{64}$ ]]
+  [[ $payload_sha =~ ^[0-9a-f]{64}$ ]]
+  [ "$(sha256sum -- "$ICONS_DIR/foo.png" | awk 'NR==1 { print $1 }')" = "$icon_sha" ]
+  [ "$(sha256sum -- "$APPS_DIR/Foo.AppImage" | awk 'NR==1 { print $1 }')" = "$payload_sha" ]
   run omarchy-appimage-remove "Foo"
   [ "$status" -eq 0 ]
 
@@ -167,6 +174,8 @@ EOF
   [ ! -e "$APPS_DIR/Foo.AppImage" ]
   [ -z "$(ls -A "$ICONS_DIR")" ]
   [[ $output != *"no recorded icon"* ]]
+  [[ $output != *"no recorded checksum"* ]]
+  [[ $output != *"it changed since install"* ]]
 }
 
 @test "remove: --keep-file preserves the payload only, in either argument order" {
@@ -624,4 +633,79 @@ restore_launcher_modes() {
   [ "$(stat -c '%a' -- "$ICONS_DIR/foo.png")" = "$icon_mode" ]
   [ "$(sha256sum -- "$ICONS_DIR/foo.png" | awk 'NR==1 { print $1 }')" = "$icon_sum" ]
   [[ $output == *"Left the icon in place: it is outside the icon directory"* ]]
+}
+
+@test "remove: leaves an icon whose bytes changed" {
+  local icon mode sum
+  install_fixture Foo.AppImage "Foo"
+  icon="$ICONS_DIR/foo.png"
+  printf 'user-replaced-icon\n' >"$icon"
+  chmod 640 "$icon"
+  mode=$(stat -c '%a' -- "$icon")
+  sum=$(sha256sum -- "$icon" | awk 'NR==1 { print $1 }')
+  run omarchy-appimage-remove "Foo"
+  [ "$status" -eq 0 ]
+  [ ! -e "$DESKTOP_DIR/Foo.desktop" ]
+  [ -f "$icon" ]
+  [ "$(stat -c '%a' -- "$icon")" = "$mode" ]
+  [ "$(sha256sum -- "$icon" | awk 'NR==1 { print $1 }')" = "$sum" ]
+  [ "$(cat "$icon")" = "user-replaced-icon" ]
+  [[ $output == *"Left the icon in place: it changed since install."* ]]
+}
+
+@test "remove: leaves an icon that has no recorded checksum" {
+  local icon mode sum
+  install_fixture Foo.AppImage "Foo"
+  icon="$ICONS_DIR/foo.png"
+  sed -i '/^X-AppImage-Icon-SHA256=/d' "$DESKTOP_DIR/Foo.desktop"
+  [ -n "$(desktop_key "$DESKTOP_DIR/Foo.desktop" X-AppImage-Icon)" ]
+  mode=$(stat -c '%a' -- "$icon")
+  sum=$(sha256sum -- "$icon" | awk 'NR==1 { print $1 }')
+  run omarchy-appimage-remove "Foo"
+  [ "$status" -eq 0 ]
+  [ ! -e "$DESKTOP_DIR/Foo.desktop" ]
+  [ "$(stat -c '%a' -- "$icon")" = "$mode" ]
+  [ "$(sha256sum -- "$icon" | awk 'NR==1 { print $1 }')" = "$sum" ]
+  [[ $output == *"Left the icon in place: this launcher has no recorded checksum."* ]]
+}
+
+@test "remove: leaves an icon whose recorded checksum is malformed" {
+  local icon mode sum
+  install_fixture Foo.AppImage "Foo"
+  icon="$ICONS_DIR/foo.png"
+  sed -i 's|^X-AppImage-Icon-SHA256=.*|X-AppImage-Icon-SHA256=ABCD|' "$DESKTOP_DIR/Foo.desktop"
+  mode=$(stat -c '%a' -- "$icon")
+  sum=$(sha256sum -- "$icon" | awk 'NR==1 { print $1 }')
+  run omarchy-appimage-remove "Foo"
+  [ "$status" -eq 0 ]
+  [ "$(stat -c '%a' -- "$icon")" = "$mode" ]
+  [ "$(sha256sum -- "$icon" | awk 'NR==1 { print $1 }')" = "$sum" ]
+  [[ $output == *"Left the icon in place: this launcher has no recorded checksum."* ]]
+}
+
+@test "remove: keeps a payload whose bytes changed" {
+  local mode sum
+  install_fixture Foo.AppImage "Foo"
+  printf 'changed-payload\n' >>"$APPS_DIR/Foo.AppImage"
+  mode=$(stat -c '%a' -- "$APPS_DIR/Foo.AppImage")
+  sum=$(sha256sum -- "$APPS_DIR/Foo.AppImage" | awk 'NR==1 { print $1 }')
+  run omarchy-appimage-remove "Foo"
+  [ "$status" -eq 0 ]
+  [ ! -e "$DESKTOP_DIR/Foo.desktop" ]
+  [ -f "$APPS_DIR/Foo.AppImage" ]
+  [ "$(stat -c '%a' -- "$APPS_DIR/Foo.AppImage")" = "$mode" ]
+  [ "$(sha256sum -- "$APPS_DIR/Foo.AppImage" | awk 'NR==1 { print $1 }')" = "$sum" ]
+  [[ $output == *"Kept the previous payload $APPS_DIR/Foo.AppImage: it changed since install"* ]]
+}
+
+@test "remove: a launcher with no payload checksum still deletes the payload" {
+  install_fixture Foo.AppImage "Foo"
+  sed -i '/^X-AppImage-Payload-SHA256=/d' "$DESKTOP_DIR/Foo.desktop"
+  [ -n "$(desktop_key "$DESKTOP_DIR/Foo.desktop" X-AppImage-Payload)" ]
+  [ -z "$(desktop_key "$DESKTOP_DIR/Foo.desktop" X-AppImage-Payload-SHA256)" ]
+  run omarchy-appimage-remove "Foo"
+  [ "$status" -eq 0 ]
+  [ ! -e "$DESKTOP_DIR/Foo.desktop" ]
+  [ ! -e "$APPS_DIR/Foo.AppImage" ]
+  [[ $output != *"it changed since install"* ]]
 }

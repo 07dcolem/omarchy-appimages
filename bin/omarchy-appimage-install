@@ -166,6 +166,114 @@ desktop_key_unescaped() {
   printf '%s' "${raw//\\\\/\\}"
 }
 
+# 8 MiB. An icon larger than this is not hashed and is not deleted.
+CONTENT_ID_ICON_MAX=8388608
+# 8 GiB, above the URL download cap. A payload above this is not hashed, so
+# install records no payload checksum and removal keeps the pre-0.1.25 rule.
+CONTENT_ID_PAYLOAD_MAX=8589934592
+CONTENT_DEV=""
+CONTENT_INO=""
+
+# 0 when $1 is 64 lowercase hex digits.
+# Duplicated in omarchy-appimage-remove and omarchy-appimage-open.
+digest_is_sha256() {
+  [[ $1 =~ ^[0-9a-f]{64}$ ]]
+}
+
+# Print "sha256 dev ino" for a regular file opened with O_NOFOLLOW.
+# $2 is the maximum size in bytes. A larger file is not read.
+# Status 1 is any other failure, including a symlink. The deadline is 60s.
+# Duplicated in omarchy-appimage-remove and omarchy-appimage-open.
+# The three copies must stay in step.
+content_id() {
+  local path=$1 max_bytes=$2
+  [[ $path == /* && $path != *$'\n'* && $path != *$'\r'* ]] || return 1
+  [[ $max_bytes =~ ^[0-9]+$ ]] || return 1
+  /usr/bin/timeout 60 /usr/bin/python3 -I -S - "$path" "$max_bytes" <<'PY'
+import hashlib
+import os
+import stat
+import sys
+
+path = sys.argv[1]
+try:
+    limit = int(sys.argv[2], 10)
+except ValueError:
+    sys.exit(1)
+if limit < 0:
+    sys.exit(1)
+try:
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+except OSError:
+    sys.exit(1)
+try:
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode):
+        sys.exit(1)
+    if st.st_size > limit:
+        sys.exit(2)
+    digest = hashlib.sha256()
+    remaining = st.st_size
+    while remaining > 0:
+        chunk = os.read(fd, min(remaining, 1024 * 1024))
+        if not chunk:
+            sys.exit(1)
+        digest.update(chunk)
+        remaining -= len(chunk)
+    again = os.fstat(fd)
+    if (
+        again.st_dev != st.st_dev
+        or again.st_ino != st.st_ino
+        or again.st_size != st.st_size
+        or not stat.S_ISREG(again.st_mode)
+    ):
+        sys.exit(1)
+    sys.stdout.write("%s %s %s\n" % (digest.hexdigest(), again.st_dev, again.st_ino))
+finally:
+    os.close(fd)
+PY
+}
+
+# 0 when lstat of $1 is a regular non-symlink file with this device and inode.
+# Duplicated in omarchy-appimage-remove and omarchy-appimage-open.
+path_inode_is() {
+  local path=$1 dev=$2 ino=$3 info=""
+  [[ $dev =~ ^[0-9]+$ && $ino =~ ^[0-9]+$ ]] || return 1
+  [[ -f $path && ! -L $path ]] || return 1
+  info=$(/usr/bin/stat -c '%d %i' -- "$path") || return 1
+  [[ $info == "$dev $ino" ]]
+}
+
+# 0 only when $2 is 64 lowercase hex and $1 still has those bytes.
+# Sets CONTENT_DEV and CONTENT_INO from the fd that was hashed.
+# Duplicated in omarchy-appimage-remove; the two copies must stay in step.
+file_matches_digest() {
+  local path=$1 digest=$2 max_bytes=$3
+  local id="" sha="" dev="" ino=""
+  CONTENT_DEV=""
+  CONTENT_INO=""
+  digest_is_sha256 "$digest" || return 1
+  id=$(content_id "$path" "$max_bytes") || return 1
+  read -r sha dev ino <<<"$id"
+  [[ $sha == "$digest" ]] || return 1
+  path_inode_is "$path" "$dev" "$ino" || return 1
+  CONTENT_DEV=$dev
+  CONTENT_INO=$ino
+}
+
+# 0 when $2 is empty (a launcher from before 0.1.25) or the file still
+# matches that checksum. A present checksum that does not match returns 1.
+# Duplicated in omarchy-appimage-remove; the two copies must stay in step.
+payload_still_ours() {
+  local path=$1 digest=$2
+  CONTENT_DEV=""
+  CONTENT_INO=""
+  if [[ -z $digest ]]; then
+    return 0
+  fi
+  file_matches_digest "$path" "$digest" "$CONTENT_ID_PAYLOAD_MAX"
+}
+
 # 0 when this launcher names the payload. 2 when the file cannot be read.
 # 1 when it does not name the payload. Exec and TryExec stay raw, matching
 # the previous scan. Duplicated in omarchy-appimage-remove.
@@ -530,6 +638,20 @@ publish_payload() {
     if [[ -L $TARGET ]]; then
       refuse_payload_occupant
     fi
+    # The bytes at this path are replaced only when they are still the
+    # payload this launcher recorded. A missing checksum is a pre-0.1.25
+    # launcher: the authorized replace stands.
+    if [[ -n $OLD_PAYLOAD_SHA ]]; then
+      if ! payload_still_ours "$TARGET" "$OLD_PAYLOAD_SHA" \
+        || ! path_inode_is "$TARGET" "$CONTENT_DEV" "$CONTENT_INO"; then
+        if [[ $TARGET == *$'\n'* || $TARGET == *$'\r'* ]]; then
+          echo "Kept the previous payload: it changed since install"
+        else
+          echo "Kept the previous payload $TARGET: it changed since install"
+        fi
+        exit 1
+      fi
+    fi
     if ! mv -T -- "$STAGING" "$TARGET"; then
       fail_publish
     fi
@@ -661,6 +783,24 @@ recorded_icon_path() {
   printf '%s' "$raw"
 }
 
+# The checksum recorded beside the icon path, or empty. Duplicated in
+# omarchy-appimage-remove; the two copies must stay in step.
+recorded_icon_sha() {
+  local file=$1 raw=""
+  [[ -f $file && ! -L $file && -r $file ]] || return 0
+  raw=$(desktop_key_unescaped "$file" X-AppImage-Icon-SHA256) || return 0
+  printf '%s' "$raw"
+}
+
+# The checksum recorded beside the payload path, or empty. Duplicated in
+# omarchy-appimage-remove; the two copies must stay in step.
+recorded_payload_sha() {
+  local file=$1 raw=""
+  [[ -f $file && ! -L $file && -r $file ]] || return 0
+  raw=$(desktop_key_unescaped "$file" X-AppImage-Payload-SHA256) || return 0
+  printf '%s' "$raw"
+}
+
 # 0 when $1 may be written. 1 when a same-name icon we did not record is in
 # the way. 2 when the icon tree cannot be scanned. $2 is the path recorded
 # in the launcher being replaced, or empty on a fresh install.
@@ -730,8 +870,9 @@ publish_new_icon() {
 # regular file this launcher already recorded. Anything else keeps the
 # existing file and leaves the path unset.
 install_bundle_icon() {
-  local dest="" decision=0 icon_parent=""
+  local dest="" decision=0 icon_parent="" id="" sha=""
   ICON_INSTALLED_PATH=""
+  ICON_INSTALLED_SHA=""
   [[ -n $ICON_SRC && -f $ICON_SRC && ! -L $ICON_SRC ]] || return 0
   EXT=$(icon_extension "$ICON_SRC")
   ICON_DIR=$(icon_install_dir "$ICON_SRC" "$EXT")
@@ -764,6 +905,11 @@ install_bundle_icon() {
       echo "Kept the existing icon named $ICON_VALUE; using a generic one."
       return 0
     fi
+    # Only replace bytes that still match the checksum this launcher recorded.
+    if ! file_matches_digest "$dest" "$OLD_ICON_SHA" "$CONTENT_ID_ICON_MAX" \
+      || ! path_inode_is "$dest" "$CONTENT_DEV" "$CONTENT_INO"; then
+      return 0
+    fi
     if ! cp --remove-destination -- "$ICON_SRC" "$dest"; then
       echo "Could not install the bundle's icon; falling back to a generic one." >&2
       return 0
@@ -777,8 +923,13 @@ install_bundle_icon() {
     return 0
   fi
   if [[ -f $dest && ! -L $dest ]]; then
-    ICON_INSTALLED_PATH=$dest
-    gtk-update-icon-cache "$ICON_BASE" &>/dev/null || true
+    id=$(content_id "$dest" "$CONTENT_ID_ICON_MAX") || id=""
+    read -r sha _ _ <<<"$id"
+    if digest_is_sha256 "$sha"; then
+      ICON_INSTALLED_PATH=$dest
+      ICON_INSTALLED_SHA=$sha
+      gtk-update-icon-cache "$ICON_BASE" &>/dev/null || true
+    fi
   fi
 }
 
@@ -815,9 +966,11 @@ icon_kept_reason() {
 }
 
 # $3, when set, is the icon this run just published and must not be removed.
-# Duplicated in omarchy-appimage-remove; the two copies must stay in step.
+# $4 is the checksum recorded beside $1. A missing or malformed checksum
+# leaves the file. Duplicated in omarchy-appimage-remove; the two copies
+# must stay in step.
 delete_recorded_icon() {
-  local path=$1 ignore=${2-} current=${3-} kept="" dir
+  local path=$1 ignore=${2-} current=${3-} digest=${4-} kept="" dir id="" sha="" dev="" ino=""
   if [[ -z $path ]]; then
     echo "Left the icon in place: this launcher has no recorded icon."
     return 0
@@ -833,11 +986,27 @@ delete_recorded_icon() {
     return 0
   fi
   dir=$(dirname -- "$path")
-  if [[ -f $path && ! -L $path ]] && icon_dir_confined "$dir"; then
+  if [[ ! -f $path || -L $path ]] || ! icon_dir_confined "$dir"; then
+    echo "Left the icon in place: it is outside the icon directory"
+    return 0
+  fi
+  if ! digest_is_sha256 "$digest"; then
+    echo "Left the icon in place: this launcher has no recorded checksum."
+    return 0
+  fi
+  id=$(content_id "$path" "$CONTENT_ID_ICON_MAX") || id=""
+  read -r sha dev ino <<<"$id"
+  if [[ $sha != "$digest" ]]; then
+    echo "Left the icon in place: it changed since install."
+    return 0
+  fi
+  dir=$(dirname -- "$path")
+  if [[ -f $path && ! -L $path ]] && icon_dir_confined "$dir" \
+    && path_inode_is "$path" "$dev" "$ino"; then
     rm -f -- "$path"
     return 0
   fi
-  echo "Left the icon in place: it is outside the icon directory"
+  echo "Left the icon in place: it changed since install."
 }
 
 require_appimage() {
@@ -1623,7 +1792,9 @@ require_plain_name "$APP_NAME"
 
 DESKTOP_FILE="$DESKTOP_DIR/$APP_NAME.desktop"
 OLD_PAYLOAD=""
+OLD_PAYLOAD_SHA=""
 OLD_ICON=""
+OLD_ICON_SHA=""
 OLD_VERSION=""
 NEW_VERSION=$(desktop_value X-AppImage-Version)
 VERSION_SOURCE=""
@@ -1687,7 +1858,9 @@ elif [[ -e $DESKTOP_FILE ]]; then
     refuse_not_our_launcher
   fi
   OLD_PAYLOAD=$(desktop_payload_path "$DESKTOP_FILE")
+  OLD_PAYLOAD_SHA=$(recorded_payload_sha "$DESKTOP_FILE")
   OLD_ICON=$(recorded_icon_path "$DESKTOP_FILE")
+  OLD_ICON_SHA=$(recorded_icon_sha "$DESKTOP_FILE")
   OLD_VERSION=$(sed -n 's/^X-AppImage-Version=//p' "$DESKTOP_FILE" | head -1)
 fi
 
@@ -1742,6 +1915,18 @@ if [[ -f $TARGET && ! -L $TARGET ]]; then
   chmod +x -- "$TARGET"
 fi
 
+# Checksum of the published bytes. A file that cannot be hashed gets no key,
+# and removal of that payload keeps the pre-0.1.25 rule.
+PAYLOAD_SHA=""
+payload_id=""
+if [[ -f $TARGET && ! -L $TARGET ]]; then
+  payload_id=$(content_id "$TARGET" "$CONTENT_ID_PAYLOAD_MAX") || payload_id=""
+  read -r PAYLOAD_SHA _ _ <<<"$payload_id"
+  if ! digest_is_sha256 "$PAYLOAD_SHA"; then
+    PAYLOAD_SHA=""
+  fi
+fi
+
 # --- icon ---
 #
 # A fresh install leaves a same-name icon alone. A replace writes only onto
@@ -1750,6 +1935,7 @@ fi
 
 ICON_VALUE=$(safe_icon_name "$APP_NAME")
 ICON_INSTALLED_PATH=""
+ICON_INSTALLED_SHA=""
 ICON_SRC=""
 
 if [[ -d $WORKDIR/squashfs-root ]]; then
@@ -1839,10 +2025,14 @@ DESKTOP
   # The payload path, for removal and collision checks. Exec carries it too, but
   # only this key is ever read back.
   printf 'X-AppImage-Payload=%s\n' "$(desktop_string_escape "$TARGET")"
-  # Only a file this install created or replaced. A kept or generic icon has
-  # no key, so a later remove cannot sweep it by name.
-  if [[ -n $ICON_INSTALLED_PATH ]]; then
+  if digest_is_sha256 "$PAYLOAD_SHA"; then
+    printf 'X-AppImage-Payload-SHA256=%s\n' "$(desktop_string_escape "$PAYLOAD_SHA")"
+  fi
+  # Only a file this install created or replaced, with the checksum of the
+  # bytes just written. A kept or generic icon has no path and no checksum.
+  if [[ -n $ICON_INSTALLED_PATH ]] && digest_is_sha256 "$ICON_INSTALLED_SHA"; then
     printf 'X-AppImage-Icon=%s\n' "$(desktop_string_escape "$ICON_INSTALLED_PATH")"
+    printf 'X-AppImage-Icon-SHA256=%s\n' "$(desktop_string_escape "$ICON_INSTALLED_SHA")"
   fi
 
   # Recorded so a later install can say what it is replacing.
@@ -1894,8 +2084,18 @@ if [[ $REPLACE == true && -n $OLD_PAYLOAD && $OLD_PAYLOAD != "$TARGET" ]] \
       echo "Kept the previous payload $OLD_PAYLOAD: $kept"
     fi
   elif [[ -f $OLD_PAYLOAD && ! -L $OLD_PAYLOAD ]]; then
-    rm -f -- "$OLD_PAYLOAD"
-    echo "Removed the previous payload $OLD_PAYLOAD"
+    if [[ -z $OLD_PAYLOAD_SHA ]]; then
+      rm -f -- "$OLD_PAYLOAD"
+      echo "Removed the previous payload $OLD_PAYLOAD"
+    elif payload_still_ours "$OLD_PAYLOAD" "$OLD_PAYLOAD_SHA" \
+      && path_inode_is "$OLD_PAYLOAD" "$CONTENT_DEV" "$CONTENT_INO"; then
+      rm -f -- "$OLD_PAYLOAD"
+      echo "Removed the previous payload $OLD_PAYLOAD"
+    elif [[ $OLD_PAYLOAD == *$'\n'* || $OLD_PAYLOAD == *$'\r'* ]]; then
+      echo "Kept the previous payload: it changed since install"
+    else
+      echo "Kept the previous payload $OLD_PAYLOAD: it changed since install"
+    fi
   else
     echo "Kept the previous payload: it is outside Applications"
   fi
@@ -1904,7 +2104,7 @@ fi
 # The new launcher is published. The previous icon goes only when this
 # launcher recorded that exact file and it is not the icon just installed.
 if [[ $REPLACE == true ]]; then
-  delete_recorded_icon "$OLD_ICON" "$DESKTOP_FILE" "$ICON_INSTALLED_PATH"
+  delete_recorded_icon "$OLD_ICON" "$DESKTOP_FILE" "$ICON_INSTALLED_PATH" "$OLD_ICON_SHA"
 fi
 
 update-desktop-database "$DESKTOP_DIR" &>/dev/null || true

@@ -5,6 +5,18 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.1.25 - 2026-12-05
+
+### Fixed
+
+- Replacing or removing an AppImage deletes a recorded icon only when the file still matches the checksum stored at install. A launcher with no checksum leaves that icon in place.
+- Replacing or removing an AppImage deletes a previous payload that has a recorded checksum only when the file still matches. A launcher with no payload checksum keeps the previous removal rules.
+- Turning the AppImage association off deletes the mime package and the handler only when their bytes still match the checksum recorded when they were written. A handler with no checksum is still removed when its marker lines match.
+
+### Changed
+
+- Plugin version is 0.1.25.
+
 ## 0.1.24 - 2026-12-05
 
 ### Fixed

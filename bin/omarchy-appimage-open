@@ -307,8 +307,77 @@ mime_package_body() {
 XML
 }
 
-sha256_text() {
-  printf '%s\n' "$1" | sha256sum | awk 'NR == 1 { print $1 }'
+# 8 MiB. A mime package or handler larger than this is not hashed and is not deleted.
+CONTENT_ID_ICON_MAX=8388608
+
+# 0 when $1 is 64 lowercase hex digits.
+# Duplicated in omarchy-appimage-install and omarchy-appimage-remove.
+digest_is_sha256() {
+  [[ $1 =~ ^[0-9a-f]{64}$ ]]
+}
+
+# Print "sha256 dev ino" for a regular file opened with O_NOFOLLOW.
+# $2 is the maximum size in bytes. A larger file is not read.
+# Status 1 is any other failure, including a symlink. The deadline is 60s.
+# Duplicated in omarchy-appimage-install and omarchy-appimage-remove.
+# The three copies must stay in step.
+content_id() {
+  local path=$1 max_bytes=$2
+  [[ $path == /* && $path != *$'\n'* && $path != *$'\r'* ]] || return 1
+  [[ $max_bytes =~ ^[0-9]+$ ]] || return 1
+  /usr/bin/timeout 60 /usr/bin/python3 -I -S - "$path" "$max_bytes" <<'PY'
+import hashlib
+import os
+import stat
+import sys
+
+path = sys.argv[1]
+try:
+    limit = int(sys.argv[2], 10)
+except ValueError:
+    sys.exit(1)
+if limit < 0:
+    sys.exit(1)
+try:
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+except OSError:
+    sys.exit(1)
+try:
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode):
+        sys.exit(1)
+    if st.st_size > limit:
+        sys.exit(2)
+    digest = hashlib.sha256()
+    remaining = st.st_size
+    while remaining > 0:
+        chunk = os.read(fd, min(remaining, 1024 * 1024))
+        if not chunk:
+            sys.exit(1)
+        digest.update(chunk)
+        remaining -= len(chunk)
+    again = os.fstat(fd)
+    if (
+        again.st_dev != st.st_dev
+        or again.st_ino != st.st_ino
+        or again.st_size != st.st_size
+        or not stat.S_ISREG(again.st_mode)
+    ):
+        sys.exit(1)
+    sys.stdout.write("%s %s %s\n" % (digest.hexdigest(), again.st_dev, again.st_ino))
+finally:
+    os.close(fd)
+PY
+}
+
+# 0 when lstat of $1 is a regular non-symlink file with this device and inode.
+# Duplicated in omarchy-appimage-install and omarchy-appimage-remove.
+path_inode_is() {
+  local path=$1 dev=$2 ino=$3 info=""
+  [[ $dev =~ ^[0-9]+$ && $ino =~ ^[0-9]+$ ]] || return 1
+  [[ -f $path && ! -L $path ]] || return 1
+  info=$(/usr/bin/stat -c '%d %i' -- "$path") || return 1
+  [[ $info == "$dev $ino" ]]
 }
 
 read_state_field() {
@@ -322,15 +391,18 @@ read_state_field() {
 }
 
 write_state() {
-  local previous=$1 mime_added=$2 mime_sha=$3
+  local previous=$1 mime_added=$2 mime_sha=$3 handler_sha=${4-}
   local body
   safe_handler_list "$previous" || die "refusing an unexpected saved handler"
   [[ $mime_added == 1 || -z $mime_added ]] || die "refusing an unexpected mime record"
+  [[ -z $handler_sha ]] || digest_is_sha256 "$handler_sha" || die "refusing an unexpected handler checksum"
+  [[ -z $mime_sha ]] || digest_is_sha256 "$mime_sha" || die "refusing an unexpected mime checksum"
   body=$(jq -nc \
     --arg previous "$previous" \
     --arg mimeAdded "$mime_added" \
     --arg mimeSha "$mime_sha" \
-    '{previous:$previous,mimeAdded:$mimeAdded,mimeSha:$mimeSha}')
+    --arg handlerSha "$handler_sha" \
+    '{previous:$previous,mimeAdded:$mimeAdded,mimeSha:$mimeSha,handlerSha:$handlerSha}')
   atomic_install "$(state_file)" 600 "$body"
 }
 
@@ -359,17 +431,20 @@ refresh_mime_database() {
 }
 
 install_mime_package_if_needed() {
-  local package body sha
+  local package body id sha
   MIME_ADDED=
   MIME_SHA=
   mime_type_known && return 0
   package=$(mime_package_file)
   if [[ ! -e $package ]]; then
     body=$(mime_package_body)
-    sha=$(sha256_text "$body")
     atomic_install "$package" 644 "$body"
-    MIME_ADDED=1
-    MIME_SHA=$sha
+    id=$(content_id "$package" "$CONTENT_ID_ICON_MAX") || id=""
+    read -r sha _ _ <<<"$id"
+    if digest_is_sha256 "$sha"; then
+      MIME_ADDED=1
+      MIME_SHA=$sha
+    fi
   fi
   # A package that was already at this path is not ours. Refresh the database
   # either way, and leave a file we did not write for the owner to remove.
@@ -377,17 +452,20 @@ install_mime_package_if_needed() {
 }
 
 remove_mime_package_if_ours() {
-  local added sha package current
+  local added sha package id got dev ino
   added=$(read_state_field mimeAdded)
   [[ $added == 1 ]] || return 0
   sha=$(read_state_field mimeSha)
   package=$(mime_package_file)
   [[ -e $package ]] || return 0
   [[ -f $package && ! -L $package ]] || return 0
-  current=$(sha256sum -- "$package" | awk 'NR == 1 { print $1 }')
-  [[ -n $sha && $current == "$sha" ]] || return 0
-  # Re-check immediately before the delete. A symlink that appeared is not ours.
+  digest_is_sha256 "$sha" || return 0
+  id=$(content_id "$package" "$CONTENT_ID_ICON_MAX") || return 0
+  read -r got dev ino <<<"$id"
+  [[ $got == "$sha" ]] || return 0
+  # Re-check immediately before the delete. A symlink or a replaced inode is not ours.
   [[ -f $package && ! -L $package ]] || return 0
+  path_inode_is "$package" "$dev" "$ino" || return 0
   rm -f -- "$package"
   refresh_mime_database
 }
@@ -410,7 +488,15 @@ DESKTOP
 }
 
 write_handler() {
-  atomic_install "$(desktop_file)" 644 "$(handler_body)"
+  local file id sha
+  file=$(desktop_file)
+  atomic_install "$file" 644 "$(handler_body)"
+  HANDLER_SHA=""
+  id=$(content_id "$file" "$CONTENT_ID_ICON_MAX") || id=""
+  read -r sha _ _ <<<"$id"
+  if digest_is_sha256 "$sha"; then
+    HANDLER_SHA=$sha
+  fi
 }
 
 handler_is_ours() {
@@ -427,11 +513,25 @@ handler_is_ours() {
 }
 
 remove_handler() {
-  local file
+  local file sha id got dev ino
   file=$(desktop_file)
   [[ -e $file ]] || return 0
   [[ -L $file ]] && die "refusing a symlink at $file"
   handler_is_ours "$file" || return 0
+  sha=$(read_state_field handlerSha)
+  # A checksum from 0.1.25 onward. Older state has none: the marker check
+  # above is the whole ownership test, so --off still removes that handler.
+  if [[ -n $sha ]]; then
+    digest_is_sha256 "$sha" || return 0
+    id=$(content_id "$file" "$CONTENT_ID_ICON_MAX") || return 0
+    read -r got dev ino <<<"$id"
+    [[ $got == "$sha" ]] || return 0
+    handler_is_ours "$file" || return 0
+    [[ -f $file && ! -L $file ]] || return 0
+    path_inode_is "$file" "$dev" "$ino" || return 0
+    rm -f -- "$file"
+    return 0
+  fi
   [[ -f $file && ! -L $file ]] || return 0
   handler_is_ours "$file" || return 0
   rm -f -- "$file"
@@ -468,7 +568,7 @@ associate_on() {
   fi
   safe_handler_list "$previous" || die "refusing an unexpected saved handler"
   write_handler
-  write_state "$previous" "$added" "$sha"
+  write_state "$previous" "$added" "$sha" "$HANDLER_SHA"
   write_user_default "$DESKTOP_ID"
   refresh_desktop_database
 }

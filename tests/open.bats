@@ -86,7 +86,7 @@ const named = context.layoutEntry({ layout: { right: ["07dcolem.appimages"] } },
 assert(named === "07dcolem.appimages", "string entry")
 assert(context.openWithPanelEnabled(named) === false, "string entry is off")
 const manifest = JSON.parse(fs.readFileSync(process.argv[3], "utf8"))
-assert(manifest.version === "0.1.24", "version")
+assert(manifest.version === "0.1.25", "version")
 assert(manifest.barWidget.defaults.openWithPanel === false, "default")
 assert(manifest.barWidget.defaults.dropDuplicateLaunchers === false, "duplicates default")
 const duplicate = manifest.barWidget.schema.find((item) => item.key === "dropDuplicateLaunchers")
@@ -431,4 +431,54 @@ JS
   [ -L "$MIME_PACKAGE" ]
   [ "$(readlink "$MIME_PACKAGE")" = "$target" ]
   [ "$(cat "$target")" = "mime-sentinel" ]
+}
+
+@test "association: --off leaves a mime package whose bytes changed" {
+  local mode sum
+  export XDG_DATA_DIRS="$TESTROOT/empty-share"
+  mkdir -p "$XDG_DATA_DIRS"
+  write_mimeapps '[Default Applications]' 'text/plain=editor.desktop'
+  omarchy-appimage-open --on
+  [ -f "$MIME_PACKAGE" ]
+  printf 'edited\n' >>"$MIME_PACKAGE"
+  chmod 640 "$MIME_PACKAGE"
+  mode=$(stat -c '%a' -- "$MIME_PACKAGE")
+  sum=$(sha256sum -- "$MIME_PACKAGE" | awk 'NR==1 { print $1 }')
+  run omarchy-appimage-open --off
+  [ "$status" -eq 0 ]
+  [ -f "$MIME_PACKAGE" ]
+  [ ! -L "$MIME_PACKAGE" ]
+  [ "$(stat -c '%a' -- "$MIME_PACKAGE")" = "$mode" ]
+  [ "$(sha256sum -- "$MIME_PACKAGE" | awk 'NR==1 { print $1 }')" = "$sum" ]
+  [ ! -e "$HANDLER" ]
+}
+
+@test "association: --off leaves a handler whose bytes changed" {
+  local mode sum
+  write_mimeapps '[Default Applications]' 'text/plain=editor.desktop'
+  omarchy-appimage-open --on
+  assert_handler_file
+  printf 'user-note\n' >>"$HANDLER"
+  chmod 640 "$HANDLER"
+  mode=$(stat -c '%a' -- "$HANDLER")
+  sum=$(sha256sum -- "$HANDLER" | awk 'NR==1 { print $1 }')
+  run omarchy-appimage-open --off
+  [ "$status" -eq 0 ]
+  [ -f "$HANDLER" ]
+  [ "$(stat -c '%a' -- "$HANDLER")" = "$mode" ]
+  [ "$(sha256sum -- "$HANDLER" | awk 'NR==1 { print $1 }')" = "$sum" ]
+  grep -qx 'user-note' "$HANDLER"
+  [ -z "$(mime_default)" ]
+}
+
+@test "association: --off still removes a handler with no recorded checksum" {
+  write_mimeapps '[Default Applications]' 'application/vnd.appimage=kept.desktop'
+  omarchy-appimage-open --on
+  assert_handler_file
+  jq 'del(.handlerSha)' "$STATE" >"$TESTROOT/state.json"
+  mv -f -- "$TESTROOT/state.json" "$STATE"
+  [ -z "$(jq -r '.handlerSha // ""' "$STATE")" ]
+  omarchy-appimage-open --off
+  [ ! -e "$HANDLER" ]
+  [ "$(mime_default)" = "kept.desktop" ]
 }
