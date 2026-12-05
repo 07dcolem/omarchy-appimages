@@ -131,7 +131,12 @@ Matches `/usr/share/omarchy/bin`.
   root desktop files are ordered by not `NoDisplay=true`, then an `Exec` that
   names `AppRun`, then the alphabetical name. Confirm then installs, or passes
   `--replace` when that app name is already installed. That install still runs
-  `--appimage-extract` after the click. Do not make the plugin run
+  `--appimage-extract` after the click, supervised with a 120 second deadline.
+  A bash the installer still controls stays pid 1 of a new pid namespace and
+  does not exec the payload. Timeout and cancel signal that process group.
+  If the installer is killed, the kernel kills the namespace, including a
+  descendant that called setsid. Failed start, timeout, and a normal exit
+  remove a partial extract. Do not make the plugin run
   `omarchy pkg add`.
 
 ## Testing

@@ -5,6 +5,16 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.1.17 - 2026-12-05
+
+### Fixed
+
+- A confirmed `--appimage-extract` has a 120 second deadline. The extract runs under a supervisor that stays pid 1 of its own pid namespace. Timeout and cancel terminate that process group. A killed installer kills the namespace too, including a descendant that called setsid. Failed start, timeout, and a normal exit remove a partial extract.
+
+### Changed
+
+- Plugin version is 0.1.17.
+
 ## 0.1.16 - 2026-11-28
 
 ### Added

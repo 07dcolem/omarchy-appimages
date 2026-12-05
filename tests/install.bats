@@ -385,6 +385,118 @@ teardown() { harness_teardown; }
   [ "$(desktop_key "$DESKTOP_DIR/Broken.desktop" Icon)" = "application-x-executable" ]
 }
 
+@test "install: a hung extract stops at the deadline and its descendant dies" {
+  make_appimage "$HOME/Downloads/Hung.AppImage" --name "Hung App"
+  # The outer timeout is only a backstop. The installer itself must stop the extract.
+  run /usr/bin/timeout -k 2 15 env OMARCHY_APPIMAGE_EXTRACT_TIMEOUT=1 APPIMAGE_EXTRACT_HANG=1 \
+    omarchy-appimage-install "$HOME/Downloads/Hung.AppImage"
+  [ "$status" -eq 0 ]
+  [[ $output == *"stopped extracting"* ]]
+  [[ $output == *"after 1s"* ]]
+  [ -f "$DESKTOP_DIR/Hung.desktop" ]
+  [ ! -e "$DESKTOP_DIR/Hung App.desktop" ]
+  [ -x "$APPS_DIR/Hung.AppImage" ]
+  [ -z "$(ls -A "$XDG_CACHE_HOME/omarchy-appimage" 2>/dev/null)" ]
+  run pgrep -f 'omarchy-appimage-extract-descendant'
+  [ "$status" -ne 0 ]
+}
+
+@test "install: cancel during extract kills the descendant and writes nothing" {
+  make_appimage "$HOME/Downloads/Hung.AppImage" --name "Hung App"
+  OMARCHY_APPIMAGE_EXTRACT_TIMEOUT=30 APPIMAGE_EXTRACT_HANG=1 \
+    omarchy-appimage-install "$HOME/Downloads/Hung.AppImage" \
+    >"$TESTROOT/cancel.out" 2>&1 &
+  install_pid=$!
+  found=0
+  for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+    if ! kill -0 "$install_pid" 2>/dev/null; then
+      break
+    fi
+    if pgrep -f 'omarchy-appimage-extract-descendant' >/dev/null; then
+      found=1
+      break
+    fi
+    /usr/bin/sleep 0.25
+  done
+  if [ "$found" -ne 1 ]; then
+    kill -KILL "$install_pid" 2>/dev/null || true
+    wait "$install_pid" 2>/dev/null || true
+    echo "descendant never appeared" >&2
+    cat "$TESTROOT/cancel.out" >&2
+    return 1
+  fi
+  kill -TERM "$install_pid"
+  wait "$install_pid" || cancel_status=$?
+  [ "$cancel_status" -eq 130 ]
+  [ ! -e "$APPS_DIR/Hung.AppImage" ]
+  [ ! -e "$DESKTOP_DIR/Hung.desktop" ]
+  [ ! -e "$DESKTOP_DIR/Hung App.desktop" ]
+  [ -e "$HOME/Downloads/Hung.AppImage" ]
+  [ -z "$(ls -A "$XDG_CACHE_HOME/omarchy-appimage" 2>/dev/null)" ]
+  /usr/bin/sleep 0.3
+  run pgrep -f 'omarchy-appimage-extract-descendant'
+  [ "$status" -ne 0 ]
+}
+
+@test "install: killing the installer kills a descendant that left the process group" {
+  make_appimage "$HOME/Downloads/Hung.AppImage" --name "Hung App"
+  OMARCHY_APPIMAGE_EXTRACT_TIMEOUT=30 APPIMAGE_EXTRACT_HANG=1 \
+    omarchy-appimage-install "$HOME/Downloads/Hung.AppImage" \
+    >"$TESTROOT/kill.out" 2>&1 &
+  install_pid=$!
+  found=0
+  for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+    if ! kill -0 "$install_pid" 2>/dev/null; then
+      break
+    fi
+    if pgrep -f 'omarchy-appimage-extract-descendant' >/dev/null; then
+      found=1
+      break
+    fi
+    /usr/bin/sleep 0.25
+  done
+  if [ "$found" -ne 1 ]; then
+    kill -KILL "$install_pid" 2>/dev/null || true
+    wait "$install_pid" 2>/dev/null || true
+    echo "descendant never appeared" >&2
+    cat "$TESTROOT/kill.out" >&2
+    return 1
+  fi
+  # SIGKILL skips the trap. The namespace still has to die with the installer.
+  kill -KILL "$install_pid"
+  wait "$install_pid" 2>/dev/null || true
+  /usr/bin/sleep 0.5
+  run pgrep -f 'omarchy-appimage-extract-descendant'
+  [ "$status" -ne 0 ]
+  [ ! -e "$APPS_DIR/Hung.AppImage" ]
+  [ ! -e "$DESKTOP_DIR/Hung.desktop" ]
+  # The trap did not run, so drop a partial extract the test itself created.
+  rm -rf "$XDG_CACHE_HOME/omarchy-appimage"
+}
+
+@test "install: an extract that fails to start is reaped and still installs" {
+  make_appimage "$HOME/Downloads/Broken.AppImage" --name "Broken App"
+  run env APPIMAGE_EXTRACT_MISSING=1 omarchy-appimage-install "$HOME/Downloads/Broken.AppImage"
+  [ "$status" -eq 0 ]
+  [[ $output == *"could not extract"* ]]
+  [[ $output == *"libfuse"* ]]
+  [ -f "$DESKTOP_DIR/Broken.desktop" ]
+  [ ! -e "$DESKTOP_DIR/Broken App.desktop" ]
+  [ -x "$APPS_DIR/Broken.AppImage" ]
+  [ -z "$(ls -A "$XDG_CACHE_HOME/omarchy-appimage" 2>/dev/null)" ]
+  run pgrep -f 'nonexistent-omarchy-appimage-extract'
+  [ "$status" -ne 0 ]
+}
+
+@test "install: a bad extract deadline falls back to 120 seconds" {
+  make_appimage "$HOME/Downloads/Foo.AppImage" --name "Foo"
+  run env OMARCHY_APPIMAGE_EXTRACT_TIMEOUT=nope \
+    omarchy-appimage-install "$HOME/Downloads/Foo.AppImage"
+  [ "$status" -eq 0 ]
+  [[ $output == *"using 120"* ]]
+  [ -f "$DESKTOP_DIR/Foo.desktop" ]
+}
+
 @test "install: the interactive picker supplies the path without typing" {
   make_appimage "$HOME/Downloads/Picked.AppImage" --name "Picked App"
   GUM_FILE="$HOME/Downloads/Picked.AppImage" run omarchy-appimage-install

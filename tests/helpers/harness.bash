@@ -52,6 +52,9 @@ harness_setup() {
 }
 
 harness_teardown() {
+  # A lifecycle test that fails must not leave its sleeper behind. The token
+  # is only on that sleeper's command line.
+  pkill -KILL -f 'omarchy-appimage-extract-descendant' 2>/dev/null || true
   # The suite must never touch the developer's real home directory.
   if ((REAL_APPS_EXISTED == 0)) && [[ -e "$REAL_HOME/Applications" ]]; then
     echo "FATAL: a test created $REAL_HOME/Applications" >&2

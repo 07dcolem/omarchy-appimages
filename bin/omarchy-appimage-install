@@ -586,6 +586,19 @@ WORKDIR=""
 INSPECT_COPY=""
 DESKTOP_READ=""
 METADATA_WARNING=""
+# The supervised --appimage-extract, when one is running. Cancel and timeout
+# kill this process group, not only the installer Quickshell started.
+EXTRACT_PID=""
+# Hard deadline for a confirmed extract. A wedged runtime must not hold Install.
+EXTRACT_LIMIT=120
+if [[ -n ${OMARCHY_APPIMAGE_EXTRACT_TIMEOUT-} ]]; then
+  if [[ ${OMARCHY_APPIMAGE_EXTRACT_TIMEOUT} =~ ^[1-9][0-9]*$ ]]; then
+    EXTRACT_LIMIT=$OMARCHY_APPIMAGE_EXTRACT_TIMEOUT
+  else
+    echo "OMARCHY_APPIMAGE_EXTRACT_TIMEOUT must be a positive number of seconds; using 120." >&2
+  fi
+fi
+
 cleanup() {
   [[ -n $STAGING && -e $STAGING ]] && rm -f "$STAGING"
   if [[ -n $STAGE_DIR && $STAGE_DIR == "$APPIMAGE_DIR"/.download.* && -d $STAGE_DIR ]]; then
@@ -594,9 +607,106 @@ cleanup() {
   [[ -n $INSPECT_COPY && -e $INSPECT_COPY ]] && rm -f "$INSPECT_COPY"
   [[ -n $DESKTOP_READ && -e $DESKTOP_READ ]] && rm -f "$DESKTOP_READ"
   [[ -n $WORKDIR && -d $WORKDIR ]] && rm -rf "$WORKDIR"
+  STAGING=""
+  STAGE_DIR=""
+  INSPECT_COPY=""
+  DESKTOP_READ=""
+  WORKDIR=""
   return 0
 }
+
+# Drop a partial extract. A successful one stays until the script exits, so the
+# icon copy can still read it; cleanup then removes it.
+discard_extract() {
+  [[ -n $WORKDIR && -d $WORKDIR ]] && rm -rf "$WORKDIR"
+  WORKDIR=""
+}
+
+# TERM the extract's process group, then KILL anything still in it, and reap
+# the leader. The leader's death SIGKILLs pid 1 (--kill-child). pid 1 is a
+# bash we still control, so the kernel then kills the namespace, including a
+# descendant that called setsid. The leader PID is unreaped until wait below,
+# so that pid cannot be reused before the signal.
+stop_extract() {
+  local pid=${1-}
+  local waited=0
+  [[ -n $pid ]] || return 0
+  if kill -0 -- "$pid" 2>/dev/null; then
+    kill -TERM -- "-$pid" 2>/dev/null || kill -TERM -- "$pid" 2>/dev/null || true
+    while ((waited < 10)); do
+      kill -0 -- "-$pid" 2>/dev/null || break
+      waited=$((waited + 1))
+      /usr/bin/sleep 0.1
+    done
+    if kill -0 -- "-$pid" 2>/dev/null; then
+      kill -KILL -- "-$pid" 2>/dev/null || kill -KILL -- "$pid" 2>/dev/null || true
+    fi
+  fi
+  wait "$pid" 2>/dev/null || true
+}
+
+# Reap before exiting. A flag would return into the installer and it could
+# still move the payload after the panel had closed.
+on_cancel() {
+  local pid=$EXTRACT_PID
+  EXTRACT_PID=""
+  stop_extract "$pid"
+  cleanup
+  exit 130
+}
+trap on_cancel INT TERM HUP
 trap cleanup EXIT
+
+# Run --appimage-extract with a deadline. Returns 124 on timeout, 127 if the
+# supervisor cannot be started, and the extract status otherwise. The bash
+# below stays pid 1 and does not exec the payload. setpriv kills unshare if
+# this installer is killed outright, which is what happens when the panel's
+# Process is destroyed without delivering this trap.
+run_bounded_extract() {
+  local file=$1
+  local dir=$2
+  local pid=0
+  local start=0
+  local status=0
+
+  if [[ ! -x /usr/bin/setpriv || ! -x /usr/bin/unshare || ! -x /usr/bin/bash ]]; then
+    echo "setpriv, unshare, and bash are required to supervise AppImage extraction." >&2
+    return 127
+  fi
+
+  # Monitor mode puts the background supervisor in its own process group.
+  # pid 1 traps TERM so a group signal stops the namespace without waiting
+  # for the payload, which is not required to honour TERM (pid 1 ignores it
+  # unless it has a handler, and a foreground wait would defer that handler).
+  set -m
+  # SC2016: $1, $2, and $! belong to the inner bash, which is pid 1.
+  # shellcheck disable=SC2016
+  /usr/bin/setpriv --pdeathsig SIGKILL -- \
+    /usr/bin/unshare --user --map-root-user --pid --fork --mount-proc --kill-child -- \
+    /usr/bin/bash -c \
+    'trap "exit 143" TERM INT HUP; cd "$1" || exit 1; "$2" --appimage-extract & wait "$!"' \
+    _ "$dir" "$file" \
+    >/dev/null 2>&1 &
+  pid=$!
+  set +m
+  EXTRACT_PID=$pid
+
+  start=$SECONDS
+  while kill -0 -- "$pid" 2>/dev/null; do
+    if ((SECONDS - start >= EXTRACT_LIMIT)); then
+      stop_extract "$pid"
+      EXTRACT_PID=""
+      return 124
+    fi
+    /usr/bin/sleep 0.1
+  done
+
+  # Same `if !` trap as the caller: `$?` would be 0, and a failed extract
+  # would be reported as a clean run.
+  wait "$pid" || status=$?
+  EXTRACT_PID=""
+  return "$status"
+}
 
 scheme=$(url_scheme "$SOURCE")
 if [[ -n $scheme ]]; then
@@ -703,21 +813,32 @@ else
   WORKDIR=$(mktemp -d "$CACHE_BASE/extract-XXXXXX")
 
   if ((APPIMAGE_TYPE == 2)); then
-    if (cd "$WORKDIR" && "$EXTRACT_FILE" --appimage-extract >/dev/null 2>&1) \
-      && [[ -d $WORKDIR/squashfs-root ]]; then
+    # `if ! cmd` turns the status into 0, so a timeout (124) would look like success.
+    extract_status=0
+    run_bounded_extract "$EXTRACT_FILE" "$WORKDIR" || extract_status=$?
+    if [[ $extract_status -eq 0 && -d $WORKDIR/squashfs-root ]]; then
       BUNDLED_DESKTOP=$(pick_root_desktop "$WORKDIR/squashfs-root")
     else
-      # A type-2 bundle that will not extract is a real failure, not the expected
-      # type-1 fallback: without its metadata the app is named after its filename
-      # and gets a generic icon. Missing FUSE is the usual cause. Say so, loudly --
-      # the degradation is otherwise silent and looks like the tool being dumb.
-      echo -e "\e[33mWarning:\e[0m could not extract $(basename "$SOURCE_FILE") to read its metadata." >&2
-      echo "         Falling back to the filename and a generic icon." >&2
-      echo "         The bundle may be damaged, or its runtime may need libfuse.so.2" >&2
-      echo "         (omarchy pkg add fuse2). Re-run afterwards for the real name and icon." >&2
+      # Failed to start, timed out, or exited without a tree. The supervisor
+      # has been reaped. Drop the partial directory now; do not leave it for
+      # the icon step or for a later run.
+      discard_extract
+      if [[ $extract_status -eq 124 ]]; then
+        echo -e "\e[33mWarning:\e[0m stopped extracting $(basename "$SOURCE_FILE") after ${EXTRACT_LIMIT}s." >&2
+        echo "         Falling back to the filename and a generic icon." >&2
+      else
+        # A type-2 bundle that will not extract is a real failure, not the expected
+        # type-1 fallback: without its metadata the app is named after its filename
+        # and gets a generic icon. Missing FUSE is the usual cause. Say so, loudly --
+        # the degradation is otherwise silent and looks like the tool being dumb.
+        echo -e "\e[33mWarning:\e[0m could not extract $(basename "$SOURCE_FILE") to read its metadata." >&2
+        echo "         Falling back to the filename and a generic icon." >&2
+        echo "         The bundle may be damaged, or its runtime may need libfuse.so.2" >&2
+        echo "         (omarchy pkg add fuse2). Re-run afterwards for the real name and icon." >&2
+      fi
     fi
 
-    if [[ -z $BUNDLED_DESKTOP && -d $WORKDIR/squashfs-root ]]; then
+    if [[ -n $WORKDIR && -z $BUNDLED_DESKTOP && -d $WORKDIR/squashfs-root ]]; then
       echo -e "\e[33mWarning:\e[0m no desktop entry inside the bundle; using the filename." >&2
     fi
   fi
