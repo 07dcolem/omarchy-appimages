@@ -5,6 +5,16 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.1.22 - 2026-12-05
+
+### Fixed
+
+- The install lock is not chmod'd. It is taken only when the opened file is a regular file this user owns, with one link and mode 0600. An existing 0600 lock is left as it is.
+
+### Changed
+
+- Plugin version is 0.1.22.
+
 ## 0.1.21 - 2026-12-05
 
 ### Fixed

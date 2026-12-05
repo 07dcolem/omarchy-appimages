@@ -1652,3 +1652,202 @@ EOF
   [ -e "$HOME/Downloads/Foo.AppImage" ]
   [ ! -e "$DESKTOP_DIR/Foo.desktop" ]
 }
+
+# Lock refusal is before publish. The download (the only copy) stays put.
+assert_foo_unpublished() {
+  local before=$1
+  [ -e "$HOME/Downloads/Foo.AppImage" ]
+  [ "$(sha256sum -- "$HOME/Downloads/Foo.AppImage" | awk 'NR==1 { print $1 }')" = "$before" ]
+  [ ! -e "$APPS_DIR/Foo.AppImage" ]
+  [ ! -e "$DESKTOP_DIR/Foo.desktop" ]
+  [ -z "$(find "$APPS_DIR" -name '.payload.staging.*' -print -quit)" ]
+  [ ! -e /tmp/omarchy-appimage-install.lock ]
+}
+
+@test "install: a hard-linked lock is refused and the other name is unchanged" {
+  make_appimage "$HOME/Downloads/Foo.AppImage" --name "Foo"
+  local before lock other
+  before=$(sha256sum -- "$HOME/Downloads/Foo.AppImage" | awk 'NR==1 { print $1 }')
+  other="$TESTROOT/not-the-lock"
+  lock="$XDG_RUNTIME_DIR/omarchy-appimage-install.lock"
+  printf 'keep-these-bytes\n' >"$other"
+  chmod 644 "$other"
+  ln -- "$other" "$lock"
+  [ "$lock" -ef "$other" ]
+  run omarchy-appimage-install "$HOME/Downloads/Foo.AppImage"
+  [ "$status" -ne 0 ]
+  [[ $output == *"hard link"* ]]
+  [ "$lock" -ef "$other" ]
+  [ "$(stat -c '%a' -- "$other")" = "644" ]
+  [ "$(stat -c '%a' -- "$lock")" = "644" ]
+  [ "$(cat "$other")" = "keep-these-bytes" ]
+  [ "$(cat "$lock")" = "keep-these-bytes" ]
+  assert_foo_unpublished "$before"
+}
+
+@test "install: a foreign-owned lock is refused and left unchanged" {
+  make_appimage "$HOME/Downloads/Foo.AppImage" --name "Foo"
+  local before lock owner
+  before=$(sha256sum -- "$HOME/Downloads/Foo.AppImage" | awk 'NR==1 { print $1 }')
+  lock="$XDG_RUNTIME_DIR/omarchy-appimage-install.lock"
+  printf 'foreign-sentinel\n' >"$TESTROOT/foreign-body"
+  # A subordinate uid from /etc/subuid, mapped through a user namespace. No sudo.
+  /usr/bin/unshare --user --map-auto --map-root-user /usr/bin/bash -c \
+    "/usr/bin/cp -- '$TESTROOT/foreign-body' '$lock' && /usr/bin/chown -- 1:1 '$lock' && /usr/bin/chmod -- 644 '$lock'"
+  owner=$(stat -c '%u' -- "$lock")
+  [ "$owner" != "$(id -u)" ]
+  run omarchy-appimage-install "$HOME/Downloads/Foo.AppImage"
+  [ "$status" -ne 0 ]
+  [[ $output == *"not owned by this user"* ]]
+  [ "$(stat -c '%u' -- "$lock")" = "$owner" ]
+  [ "$(stat -c '%a' -- "$lock")" = "644" ]
+  [ "$(cat "$lock")" = "foreign-sentinel" ]
+  assert_foo_unpublished "$before"
+}
+
+@test "install: an existing lock that is not mode 0600 is refused and not chmod'd" {
+  make_appimage "$HOME/Downloads/Foo.AppImage" --name "Foo"
+  local before lock
+  before=$(sha256sum -- "$HOME/Downloads/Foo.AppImage" | awk 'NR==1 { print $1 }')
+  lock="$XDG_RUNTIME_DIR/omarchy-appimage-install.lock"
+  printf 'plain-lock\n' >"$lock"
+  chmod 644 "$lock"
+  [ "$(stat -c '%h' -- "$lock")" = "1" ]
+  run omarchy-appimage-install "$HOME/Downloads/Foo.AppImage"
+  [ "$status" -ne 0 ]
+  [[ $output == *"0600"* ]]
+  [ "$(stat -c '%a' -- "$lock")" = "644" ]
+  [ "$(stat -c '%h' -- "$lock")" = "1" ]
+  [ "$(cat "$lock")" = "plain-lock" ]
+  assert_foo_unpublished "$before"
+}
+
+@test "install: a directory at the lock path is refused and left a directory" {
+  make_appimage "$HOME/Downloads/Foo.AppImage" --name "Foo"
+  local before lock mode
+  before=$(sha256sum -- "$HOME/Downloads/Foo.AppImage" | awk 'NR==1 { print $1 }')
+  lock="$XDG_RUNTIME_DIR/omarchy-appimage-install.lock"
+  mkdir -p "$lock/kept"
+  printf 'inside\n' >"$lock/kept/file"
+  chmod 700 "$lock"
+  mode=$(stat -c '%a' -- "$lock")
+  run omarchy-appimage-install "$HOME/Downloads/Foo.AppImage"
+  [ "$status" -ne 0 ]
+  [[ $output == *"not a regular file"* ]]
+  [ -d "$lock" ]
+  [ ! -f "$lock" ]
+  [ ! -L "$lock" ]
+  [ "$(stat -c '%a' -- "$lock")" = "$mode" ]
+  [ "$(cat "$lock/kept/file")" = "inside" ]
+  assert_foo_unpublished "$before"
+}
+
+@test "install: a fifo at the lock path is refused and left a fifo" {
+  make_appimage "$HOME/Downloads/Foo.AppImage" --name "Foo"
+  local before lock
+  before=$(sha256sum -- "$HOME/Downloads/Foo.AppImage" | awk 'NR==1 { print $1 }')
+  lock="$XDG_RUNTIME_DIR/omarchy-appimage-install.lock"
+  /usr/bin/mkfifo "$lock"
+  chmod 644 "$lock"
+  run /usr/bin/timeout 15 omarchy-appimage-install "$HOME/Downloads/Foo.AppImage"
+  [ "$status" -ne 0 ]
+  [ "$status" -ne 124 ]
+  [[ $output == *"not a regular file"* ]]
+  [ -p "$lock" ]
+  [ "$(stat -c '%a' -- "$lock")" = "644" ]
+  assert_foo_unpublished "$before"
+}
+
+@test "install: a symlink runtime dir is refused and not used as the lock parent" {
+  make_appimage "$HOME/Downloads/Foo.AppImage" --name "Foo"
+  local before
+  before=$(sha256sum -- "$HOME/Downloads/Foo.AppImage" | awk 'NR==1 { print $1 }')
+  mkdir -p "$TESTROOT/real-run"
+  chmod 700 "$TESTROOT/real-run"
+  ln -s "$TESTROOT/real-run" "$TESTROOT/linked-run"
+  run env XDG_RUNTIME_DIR="$TESTROOT/linked-run" omarchy-appimage-install "$HOME/Downloads/Foo.AppImage"
+  [ "$status" -ne 0 ]
+  [[ $output == *"symlink"* ]]
+  [ -L "$TESTROOT/linked-run" ]
+  [ ! -e "$TESTROOT/real-run/omarchy-appimage-install.lock" ]
+  [ ! -e "$APPS_DIR/.install.lock" ]
+  assert_foo_unpublished "$before"
+}
+
+@test "install: a symlink Applications dir is refused as the lock parent" {
+  make_appimage "$HOME/Downloads/Foo.AppImage" --name "Foo"
+  local before
+  before=$(sha256sum -- "$HOME/Downloads/Foo.AppImage" | awk 'NR==1 { print $1 }')
+  mv "$APPS_DIR" "$TESTROOT/real-apps"
+  ln -s "$TESTROOT/real-apps" "$APPS_DIR"
+  run env XDG_RUNTIME_DIR=/no/such/omarchy-runtime omarchy-appimage-install "$HOME/Downloads/Foo.AppImage"
+  [ "$status" -ne 0 ]
+  [[ $output == *"symlink"* ]]
+  [ -L "$APPS_DIR" ]
+  [ "$(readlink "$APPS_DIR")" = "$TESTROOT/real-apps" ]
+  [ ! -e "$TESTROOT/real-apps/.install.lock" ]
+  [ ! -e "$TESTROOT/real-apps/Foo.AppImage" ]
+  [ -z "$(find "$TESTROOT/real-apps" -name '.payload.staging.*' -print -quit)" ]
+  [ -e "$HOME/Downloads/Foo.AppImage" ]
+  [ "$(sha256sum -- "$HOME/Downloads/Foo.AppImage" | awk 'NR==1 { print $1 }')" = "$before" ]
+  [ ! -e "$DESKTOP_DIR/Foo.desktop" ]
+  [ ! -e /tmp/omarchy-appimage-install.lock ]
+}
+
+@test "install: an Applications dir owned by another user is refused as the lock parent" {
+  make_appimage "$HOME/Downloads/Foo.AppImage" --name "Foo"
+  local before owner
+  before=$(sha256sum -- "$HOME/Downloads/Foo.AppImage" | awk 'NR==1 { print $1 }')
+  /usr/bin/unshare --user --map-auto --map-root-user /usr/bin/bash -c \
+    "/usr/bin/chown -- 1:1 '$APPS_DIR' && /usr/bin/chmod -- 777 '$APPS_DIR'"
+  owner=$(stat -c '%u' -- "$APPS_DIR")
+  [ "$owner" != "$(id -u)" ]
+  run env XDG_RUNTIME_DIR=/no/such/omarchy-runtime omarchy-appimage-install "$HOME/Downloads/Foo.AppImage"
+  [ "$status" -ne 0 ]
+  [[ $output == *"not owned by this user"* ]]
+  [ "$(stat -c '%u' -- "$APPS_DIR")" = "$owner" ]
+  [ "$(stat -c '%a' -- "$APPS_DIR")" = "777" ]
+  [ ! -e "$APPS_DIR/.install.lock" ]
+  assert_foo_unpublished "$before"
+}
+
+@test "install: a group-writable Applications dir is refused as the lock parent" {
+  make_appimage "$HOME/Downloads/Foo.AppImage" --name "Foo"
+  local before
+  before=$(sha256sum -- "$HOME/Downloads/Foo.AppImage" | awk 'NR==1 { print $1 }')
+  chmod 775 "$APPS_DIR"
+  run env XDG_RUNTIME_DIR=/no/such/omarchy-runtime omarchy-appimage-install "$HOME/Downloads/Foo.AppImage"
+  [ "$status" -ne 0 ]
+  [[ $output == *"writable"* ]]
+  [ "$(stat -c '%a' -- "$APPS_DIR")" = "775" ]
+  [ ! -e "$APPS_DIR/.install.lock" ]
+  assert_foo_unpublished "$before"
+}
+
+@test "install: the lock is a private leftover and an existing 0600 lock is not chmod'd" {
+  make_appimage "$HOME/Downloads/Foo.AppImage" --name "Foo"
+  run omarchy-appimage-install "$HOME/Downloads/Foo.AppImage"
+  [ "$status" -eq 0 ]
+  local lock stamp
+  lock="$XDG_RUNTIME_DIR/omarchy-appimage-install.lock"
+  [ -f "$lock" ]
+  [ ! -L "$lock" ]
+  [ "$(stat -c '%a' -- "$lock")" = "600" ]
+  [ "$(stat -c '%h' -- "$lock")" = "1" ]
+  [ "$(stat -c '%u' -- "$lock")" = "$(id -u)" ]
+  [ ! -e "$APPS_DIR/.install.lock" ]
+  [ ! -e /tmp/omarchy-appimage-install.lock ]
+  printf 'kept\n' >"$lock"
+  [ "$(stat -c '%a' -- "$lock")" = "600" ]
+  stamp=$(stat -c '%z' -- "$lock")
+  make_appimage "$HOME/Downloads/Bar.AppImage" --name "Bar"
+  run omarchy-appimage-install "$HOME/Downloads/Bar.AppImage"
+  [ "$status" -eq 0 ]
+  [ -f "$lock" ]
+  [ "$(cat "$lock")" = "kept" ]
+  [ "$(stat -c '%z' -- "$lock")" = "$stamp" ]
+  [ "$(stat -c '%a' -- "$lock")" = "600" ]
+  [ "$(stat -c '%h' -- "$lock")" = "1" ]
+  [ "$(stat -c '%u' -- "$lock")" = "$(id -u)" ]
+  [ -x "$APPS_DIR/Bar.AppImage" ]
+}

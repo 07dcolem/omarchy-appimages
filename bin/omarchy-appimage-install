@@ -130,24 +130,92 @@ refuse_install_lock() {
   exit 1
 }
 
+# $2 is st_mode in hex (%f), then uid, link count, and %a mode. Refuse unless
+# this is a regular file owned by $6, with one link and mode 0600. Callers
+# must not chmod or write the file before this passes.
+install_lock_fields_ok() {
+  local label=$1 raw=$2 owner=$3 nlink=$4 mode=$5 uid=$6
+  if (((16#$raw & 8#170000) != 8#100000)); then
+    refuse_install_lock "$label is not a regular file."
+  fi
+  if [[ $owner != "$uid" ]]; then
+    refuse_install_lock "$label is not owned by this user."
+  fi
+  if [[ $nlink != 1 ]]; then
+    refuse_install_lock "$label has more than one hard link."
+  fi
+  if [[ $mode != 600 ]]; then
+    refuse_install_lock "$label is not mode 0600."
+  fi
+}
+
+# lstat. A symlink is not a regular file here: stat is not given -L.
+install_lock_path_ok() {
+  local path=$1 uid=$2 info raw owner nlink mode
+  info=$(/usr/bin/stat -c '%f %u %h %a' -- "$path") || exit 1
+  read -r raw owner nlink mode <<<"$info"
+  install_lock_fields_ok "$path" "$raw" "$owner" "$nlink" "$mode" "$uid"
+}
+
+# The parent we are about to create a lock in. A symlink is refused, not
+# followed. $2 true means the Applications fallback: it must be owned by this
+# user and not group or world writable, so another user cannot plant a name there.
+install_lock_parent_ok() {
+  local parent=$1 fallback=$2 uid=$3 owner raw
+  if [[ -L $parent ]]; then
+    refuse_install_lock "$parent is a symlink."
+  fi
+  if [[ ! -d $parent ]]; then
+    refuse_install_lock "$parent is not a directory."
+  fi
+  [[ $fallback == true ]] || return 0
+  owner=$(/usr/bin/stat -c '%u' -- "$parent") || exit 1
+  raw=$(/usr/bin/stat -c '%f' -- "$parent") || exit 1
+  if [[ $owner != "$uid" ]]; then
+    refuse_install_lock "$parent is not owned by this user."
+  fi
+  # 020 is group write, 002 is other write. Sticky and setgid are not those bits.
+  if (((16#$raw & 8#22) != 0)); then
+    refuse_install_lock "$parent is group or world writable."
+  fi
+}
+
 # One advisory lock for every install on this machine. Held on fd 9 until this
 # process exits, so a leftover file is not a stale deadlock. The file is never
 # removed: unlinking it lets the next installer create a different inode and
 # miss this waiter. No environment variable skips or weakens this.
 #
 # Prefer the session runtime dir. A bare /tmp name is a symlink plant, so the
-# fallback is Applications, which this user owns. A symlink at the lock path
-# is refused. noclobber treats a dangling symlink as existing and does not
-# follow it. The opened fd is checked against the path's own inode so a swap
-# between the check and the open cannot lock the symlink's target.
+# fallback is Applications. A symlink at either parent is refused. noclobber
+# treats a dangling symlink as existing and does not follow it. bash cannot
+# open with O_NOFOLLOW, so the opened fd is checked against the path inode
+# and is not chmod'd, written, or passed to flock until that check passes.
+# A hard link would share a chmod with the other name. An existing file whose
+# mode is not already 0600 is refused rather than chmod'd.
 acquire_install_lock() {
-  local lock_path runtime old_umask path_id fd_id mode
+  local lock_path runtime parent fallback old_umask uid
+  local path_id fd_info fd_id fd_raw fd_owner fd_nlink fd_mode
+  uid=$(/usr/bin/id -u) || exit 1
   runtime=${XDG_RUNTIME_DIR-}
-  if [[ $runtime == /* && -d $runtime ]]; then
-    lock_path=$runtime/omarchy-appimage-install.lock
+  fallback=false
+  if [[ $runtime == /* ]]; then
+    if [[ -L $runtime ]]; then
+      refuse_install_lock "$runtime is a symlink."
+    fi
+    if [[ -d $runtime ]]; then
+      parent=$runtime
+      lock_path=$runtime/omarchy-appimage-install.lock
+    else
+      fallback=true
+    fi
   else
+    fallback=true
+  fi
+  if [[ $fallback == true ]]; then
+    parent=$APPIMAGE_DIR
     lock_path=$APPIMAGE_DIR/.install.lock
   fi
+  install_lock_parent_ok "$parent" "$fallback" "$uid"
 
   [[ -L $lock_path ]] && refuse_install_lock "$lock_path is a symlink."
 
@@ -166,23 +234,25 @@ acquire_install_lock() {
   if [[ ! -f $lock_path ]]; then
     refuse_install_lock "$lock_path is not a regular file."
   fi
+  # Refuse a planted inode before opening it. A later fstat of fd 9 repeats
+  # this against the descriptor flock will use.
+  install_lock_path_ok "$lock_path" "$uid"
 
   # Numbered fd: bash marks {varname} close-on-exec, and flock(1) has to
   # inherit this fd. After flock exits, this shell still holds it, so the
-  # lock stays until the process exits.
-  exec 9>>"$lock_path"
+  # lock stays until the process exits. Append does not truncate.
+  exec 9>>"$lock_path" || refuse_install_lock "could not open $lock_path."
 
   if [[ -L $lock_path ]]; then
     refuse_install_lock "$lock_path is a symlink."
   fi
   path_id=$(/usr/bin/stat -c '%d:%i' -- "$lock_path") || exit 1
-  fd_id=$(/usr/bin/stat -L -c '%d:%i' -- /proc/self/fd/9) || exit 1
+  fd_info=$(/usr/bin/stat -L -c '%d:%i %f %u %h %a' -- /proc/self/fd/9) || exit 1
+  read -r fd_id fd_raw fd_owner fd_nlink fd_mode <<<"$fd_info"
   if [[ $path_id != "$fd_id" ]]; then
     refuse_install_lock "$lock_path is a symlink."
   fi
-  chmod 0600 /proc/self/fd/9 || refuse_install_lock "could not restrict $lock_path to mode 0600."
-  mode=$(/usr/bin/stat -L -c '%a' -- /proc/self/fd/9) || exit 1
-  [[ $mode == 600 ]] || refuse_install_lock "could not restrict $lock_path to mode 0600."
+  install_lock_fields_ok "$lock_path" "$fd_raw" "$fd_owner" "$fd_nlink" "$fd_mode" "$uid"
   /usr/bin/flock 9
 }
 
