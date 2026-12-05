@@ -447,6 +447,55 @@ sha256_matches() {
   [[ $expected == "$actual" ]]
 }
 
+# Same bytes. The destination must be a regular file we created or published,
+# not a symlink. cmp and stat are pinned so a PATH stand-in cannot bless a
+# different file and let us delete the original.
+files_match() {
+  local src="$1" dst="$2" src_size dst_size
+  [[ -e $src && -f $src ]] || return 1
+  [[ -e $dst && -f $dst && ! -L $dst ]] || return 1
+  src_size=$(/usr/bin/stat -c '%s' -- "$src") || return 1
+  dst_size=$(/usr/bin/stat -c '%s' -- "$dst") || return 1
+  [[ $src_size == "$dst_size" ]] || return 1
+  /usr/bin/cmp -s -- "$src" "$dst"
+}
+
+# $1 is the file we are about to run or publish. A mismatch leaves the user's
+# file where it is: this function does not delete anything.
+verify_sha256_file() {
+  local file="$1" actual
+  if [[ ! $EXPECTED_SHA =~ ^[0-9a-f]{64}$ ]]; then
+    echo "SHA-256 must be 64 lowercase hex digits (got ${#EXPECTED_SHA} characters)." >&2
+    exit 1
+  fi
+  actual=$(/usr/bin/sha256sum -- "$file") || exit 1
+  actual=${actual%% *}
+  if ! sha256_matches "$EXPECTED_SHA" "$actual"; then
+    echo "SHA-256 mismatch; the original was left in place." >&2
+    echo "Expected: $EXPECTED_SHA" >&2
+    echo "Got:      $actual" >&2
+    exit 1
+  fi
+}
+
+# Our copy, in an unpredictable name in Applications. cleanup may delete it.
+# The user's file is not moved and is not passed to rm here.
+stage_local_copy() {
+  STAGING=$(mktemp "$APPIMAGE_DIR/.payload.staging.XXXXXX") || exit 1
+  # --remove-destination unlinks a swapped symlink instead of writing through it.
+  if ! cp --remove-destination --reflink=auto -- "$SOURCE_FILE" "$STAGING"; then
+    echo "Could not copy the AppImage into Applications. The original was left in place." >&2
+    exit 1
+  fi
+  if ! files_match "$SOURCE_FILE" "$STAGING"; then
+    echo "The staged copy does not match the original. The original was left in place." >&2
+    exit 1
+  fi
+  if [[ $SHA_FROM_CLI == true ]]; then
+    verify_sha256_file "$STAGING"
+  fi
+}
+
 require_url_filename() {
   local name="$1"
   if [[ -z $name || $name == "." || $name == ".." || $name == */* || $name == *[$'\t\n\r']* ]]; then
@@ -585,8 +634,8 @@ if [[ $INSPECT == false ]]; then
   mkdir -p "$APPIMAGE_DIR" "$ICON_BASE" "$DESKTOP_DIR"
 fi
 
-# Everything that can refuse the install is evaluated before the payload is
-# moved, so a rejected install leaves the user's file where they left it.
+# A rejected install must leave the user's file where they left it. Staging is
+# only ever a copy we made. cleanup deletes that copy, never the original.
 STAGING=""
 STAGE_DIR=""
 WORKDIR=""
@@ -610,7 +659,8 @@ if [[ -n ${OMARCHY_APPIMAGE_EXTRACT_TIMEOUT-} ]]; then
 fi
 
 cleanup() {
-  [[ -n $STAGING && -e $STAGING ]] && rm -f "$STAGING"
+  # STAGING is a download or a copy we made. It is never the user's original.
+  [[ -n $STAGING && -e $STAGING ]] && rm -f -- "$STAGING"
   if [[ -n $STAGE_DIR && $STAGE_DIR == "$APPIMAGE_DIR"/.download.* && -d $STAGE_DIR ]]; then
     rm -rf "$STAGE_DIR"
   fi
@@ -835,6 +885,8 @@ require_appimage "$SOURCE_FILE"
 # A URL download is not marked executable, and --appimage-extract does not run,
 # until the digest has matched and execution is confirmed. --inspect never runs
 # the file: it reads a type-2 desktop entry from the embedded squashfs.
+# A local file that is not already the target is copied first. Extract and the
+# publish below then use that copy, so the original is not chmod'd or moved.
 BUNDLED_DESKTOP=""
 EXTRACT_FILE="$SOURCE_FILE"
 if [[ $INSPECT == true ]]; then
@@ -846,9 +898,25 @@ if [[ $INSPECT == true ]]; then
 else
   if [[ $DOWNLOADED == true ]]; then
     confirm_url_exec "$(stat -c '%s' "$SOURCE_FILE")" "$ACTUAL_SHA"
+    # Browsers save downloads without the executable bit, and extraction needs it.
+    chmod +x "$SOURCE_FILE"
+  elif [[ $SOURCE_FILE -ef $TARGET ]]; then
+    # The file already is the payload. A failure here must not delete it.
+    if [[ $SHA_FROM_CLI == true ]]; then
+      verify_sha256_file "$SOURCE_FILE"
+    fi
+    chmod +x "$SOURCE_FILE"
+  else
+    # The panel's confirmed digest, when it passed one. Checked on the original
+    # before we copy, then again on the copy inside stage_local_copy, so a swap
+    # between the confirm view and the publish is not what gets installed.
+    if [[ $SHA_FROM_CLI == true ]]; then
+      verify_sha256_file "$SOURCE_FILE"
+    fi
+    stage_local_copy
+    chmod +x "$STAGING"
+    EXTRACT_FILE=$STAGING
   fi
-  # Browsers save downloads without the executable bit, and extraction needs it.
-  chmod +x "$SOURCE_FILE"
 
   # Full extract rather than a targeted pattern extract: .DirIcon is usually a
   # symlink into usr/share/icons, so a pattern extract leaves it dangling. Extract
@@ -999,41 +1067,59 @@ MIME_TYPES=$(desktop_value MimeType)
 APP_COMMENT=$(desktop_value Comment)
 [[ -n $APP_COMMENT ]] || APP_COMMENT="$APP_NAME"
 
-# --- stage the payload ---
+# --- publish the payload ---
 #
-# Always via a temporary name inside the target directory, then rename into
-# place. When source and target share a filesystem both steps are renames; when
-# they do not, the copy lands on the temporary name, so an interrupted install
-# never leaves a partial payload at the final path.
+# A download's staging file is already our copy. A local file was copied into
+# .payload.staging.* before extract. Publish is a rename in this directory.
+# -T so a directory at the final name fails instead of swallowing the copy.
+# The original is removed only after that rename is checked. Clearing STAGING
+# first means a later failure cannot make cleanup delete the published file.
 
 if [[ $SOURCE_FILE -ef $TARGET ]]; then
   echo "Already in place: $TARGET"
 else
-  if [[ $DOWNLOADED == false ]]; then
-    # Same directory as the final name, so the publish below is a rename.
-    # The name is unpredictable: a $$ suffix is not.
-    STAGING=$(mktemp "$APPIMAGE_DIR/.payload.staging.XXXXXX")
-    mv -- "$SOURCE_FILE" "$STAGING"
+  if ! mv -T -- "$STAGING" "$TARGET"; then
+    if [[ $DOWNLOADED == true ]]; then
+      echo "Could not publish the downloaded AppImage." >&2
+    else
+      echo "Could not publish the AppImage. The original was left in place." >&2
+    fi
+    exit 1
   fi
-  mv "$STAGING" "$TARGET"
   STAGING=""
-  if [[ -n $STAGE_DIR && $STAGE_DIR == "$APPIMAGE_DIR"/.download.* ]]; then
-    rm -rf "$STAGE_DIR"
-    STAGE_DIR=""
-  fi
   if [[ $DOWNLOADED == true ]]; then
+    if [[ -n $STAGE_DIR && $STAGE_DIR == "$APPIMAGE_DIR"/.download.* ]]; then
+      rm -rf -- "$STAGE_DIR"
+      STAGE_DIR=""
+    fi
     echo "Downloaded to $TARGET"
-  else
+  elif [[ $SOURCE_FILE -ef $TARGET ]]; then
+    echo "Already in place: $TARGET"
+  elif ! files_match "$SOURCE_FILE" "$TARGET"; then
+    echo "The published AppImage does not match the original. The original was left in place." >&2
+    exit 1
+  elif rm -f -- "$SOURCE_FILE"; then
     echo "Moved $SOURCE -> $TARGET"
+  else
+    # Publish succeeded. A source we cannot unlink is not a failed install.
+    echo "Installed $TARGET. Could not remove the original $SOURCE_FILE."
   fi
 fi
 
 chmod +x "$TARGET"
 
 if [[ $REPLACE == true ]]; then
-  if [[ -n $OLD_PAYLOAD && $OLD_PAYLOAD != "$TARGET" && -f $OLD_PAYLOAD ]]; then
-    rm -f "$OLD_PAYLOAD"
-    echo "Removed the previous payload $OLD_PAYLOAD"
+  # Never unlink the file we just published, or the user's original if it is
+  # still the only copy (publish was not verified, or the unlink above failed).
+  if [[ -n $OLD_PAYLOAD && $OLD_PAYLOAD != "$TARGET" && -e $OLD_PAYLOAD ]]; then
+    if [[ $OLD_PAYLOAD -ef $TARGET ]]; then
+      :
+    elif [[ -e $SOURCE_FILE && $OLD_PAYLOAD -ef $SOURCE_FILE ]]; then
+      :
+    else
+      rm -f -- "$OLD_PAYLOAD"
+      echo "Removed the previous payload $OLD_PAYLOAD"
+    fi
   fi
   # Sweep the old icon before writing the new one: a different resolution lands
   # in a different hicolor directory and would otherwise linger.
@@ -1065,8 +1151,8 @@ ICON_INSTALLED=false
 if [[ -n $ICON_SRC && -f $ICON_SRC ]]; then
   EXT=$(icon_extension "$ICON_SRC")
   ICON_DIR=$(icon_install_dir "$ICON_SRC" "$EXT")
-  # The payload has already moved by this point, so a failure here must not
-  # abort under set -e and strand it with no launcher.
+  # The payload is already published, so a failure here must not abort under
+  # set -e and strand it with no launcher.
   if mkdir -p "$ICON_DIR" 2>/dev/null && cp "$ICON_SRC" "$ICON_DIR/$ICON_VALUE.$EXT" 2>/dev/null; then
     ICON_INSTALLED=true
     gtk-update-icon-cache "$ICON_BASE" &>/dev/null || true

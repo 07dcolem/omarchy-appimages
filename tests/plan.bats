@@ -41,6 +41,41 @@ JS
   [ "$detail" = "" ]
 }
 
+@test "plan: a file already at its destination is a relist" {
+  detail=$(plan_detail '{"ok":true,"name":"Orphan","source":"/home/u/Applications/Orphan.AppImage","version":"1.0","versionSource":"desktop","existing":false,"sameFile":true,"payloadConflict":false,"target":"/home/u/Applications/Orphan.AppImage","warning":""}')
+  [ "$detail" = "Orphan is already in Applications." ]
+
+  node --input-type=commonjs - "$REPO_ROOT/Model.js" <<'JS'
+const fs = require("fs")
+const vm = require("vm")
+const src = fs.readFileSync(process.argv[2], "utf8").replace(/^\.pragma library\s*/, "")
+const context = {}
+vm.createContext(context)
+vm.runInContext(src, context)
+const data = {
+  ok: true,
+  name: "Orphan",
+  source: "/home/u/Applications/Orphan.AppImage",
+  existing: false,
+  sameFile: true,
+  payloadConflict: false
+}
+const plan = context.planFromInspect(data)
+if (plan.button !== "Relist" || plan.enabled !== true || plan.replace !== false) {
+  throw new Error("relist plan")
+}
+if (plan.note !== "Relist writes the launcher and the icon. The file stays where it is.") {
+  throw new Error("relist note")
+}
+const installed = context.planFromInspect({
+  ok: true, name: "Foo", source: "/a", existing: true, sameFile: true, payloadConflict: false
+})
+if (installed.enabled !== false || installed.title !== "Already installed") {
+  throw new Error("already installed")
+}
+JS
+}
+
 @test "plan: the reader reason is shown on an update" {
   detail=$(plan_detail '{"ok":true,"name":"Same App","source":"/tmp/Same App.AppImage","version":"","versionSource":"","oldVersion":"1.0","oldVersionSource":"desktop","existing":true,"sameFile":false,"payloadConflict":false,"target":"/home/u/Applications/Same App.AppImage","oldPayload":"/home/u/Applications/Old.AppImage","warning":"This is a type-1 AppImage. Confirm shows the filename."}')
   [ "$detail" = "Updates Same App (1.0). The previous file is removed. This is a type-1 AppImage. Confirm shows the filename." ]

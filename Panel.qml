@@ -23,11 +23,14 @@ Item {
   property bool fuseOk: true
   property bool pythonOk: true
   property bool squashfsOk: true
-  property string mode: "list" // list | confirm | remove | unlist
+  property string mode: "list" // list | hidden | confirm | remove | unlist
+  // Which list a confirm, remove, or unlist dialog returns to.
+  property string listMode: "list" // list | hidden
   property bool removeLauncherOnly: false
   property int pickSerial: 0
   property string status: ""
   property var apps: []
+  property var hiddenApps: []
   property int cursor: 0
 
   property string pendingPath: ""
@@ -40,7 +43,7 @@ Item {
   property bool confirmEnabled: true
   property string confirmTitle: "Install this AppImage?"
   property string confirmDetail: ""
-  property string confirmNote: "Install moves the file into Applications."
+  property string confirmNote: "The original is removed only after a verified copy is in Applications."
   property string confirmButton: "Install"
   property var pendingRemove: null
 
@@ -121,6 +124,8 @@ Item {
     try { payload = JSON.parse(payloadJson || "{}") || {} } catch (e) {}
     var fromDrop = !!(payload.path || payload.entries)
     root.opened = true
+    root.mode = "list"
+    root.listMode = "list"
     // Keep the keyboard grab off while the drop's layer maps. Drop enter
     // and exit must not write this. That flip is what stuck the window.
     root.dragging = fromDrop
@@ -146,9 +151,11 @@ Item {
     dragSettle.stop()
     root.busy = false
     root.mode = "list"
+    root.listMode = "list"
     root.clearConfirm()
     prime.stop()
     listProc.running = false
+    hiddenProc.running = false
     installProc.running = false
     removeProc.running = false
     hashProc.running = false
@@ -294,12 +301,20 @@ Item {
   }
 
   function dismiss() {
-    if (root.mode !== "list") {
-      cancelDialog()
+    var next = Model.escapeMode(root.mode, root.listMode)
+    if (next === "close") {
+      if (shell && typeof shell.hide === "function") shell.hide(pluginId)
+      else close()
       return
     }
-    if (shell && typeof shell.hide === "function") shell.hide(pluginId)
-    else close()
+    if (next === "list" && root.mode === "hidden") {
+      showInstalled()
+      return
+    }
+    root.mode = next
+    root.clearConfirm()
+    root.pendingRemove = null
+    inspectProc.running = false
   }
 
   function refresh() {
@@ -308,8 +323,47 @@ Item {
     listProc.running = true
   }
 
-  function applyList(code, text) {
+  function refreshHidden() {
+    if (hiddenProc.running) hiddenProc.running = false
+    hiddenProc.command = [listBin, "--unlisted"]
+    hiddenProc.running = true
+  }
+
+  function showInstalled() {
+    root.listMode = "list"
+    root.mode = "list"
+    root.cursor = 0
+    refresh()
+  }
+
+  function showHidden() {
+    root.listMode = "hidden"
+    root.mode = "hidden"
+    root.cursor = 0
+    root.status = ""
+    refreshHidden()
+  }
+
+  function toggleHidden() {
+    if (Model.hiddenToggleMode(root.mode) === "hidden") showHidden()
+    else showInstalled()
+  }
+
+  function applyList(kind, code, text) {
     var parsed = Model.parseList(text)
+    if (kind === "hidden") {
+      if (code !== 0 || !parsed.ok) {
+        root.hiddenApps = []
+        root.status = parsed.error || "Could not read hidden AppImages"
+        return
+      }
+      root.fuseOk = parsed.fuse
+      root.pythonOk = parsed.python
+      root.squashfsOk = parsed.unsquashfs
+      root.hiddenApps = parsed.apps
+      if (root.cursor >= root.hiddenApps.length) root.cursor = Math.max(0, root.hiddenApps.length - 1)
+      return
+    }
     if (code !== 0 || !parsed.ok) {
       root.status = parsed.error || "Could not read installed AppImages"
       return
@@ -353,11 +407,14 @@ Item {
     root.confirmEnabled = false
     root.confirmTitle = "Install this AppImage?"
     root.confirmDetail = "Reading the AppImage…"
-    root.confirmNote = "Install moves the file into Applications."
+    root.confirmNote = "The original is removed only after a verified copy is in Applications."
     root.confirmButton = "Install"
     root.inspectPending = true
     root.mode = "confirm"
     if (hashProc.running) hashProc.running = false
+    // The digest is pinned only for this path. A late result from the previous
+    // file must not become the digest install checks.
+    hashProc.startedPath = path
     hashProc.command = ["/usr/bin/sha256sum", "--", path]
     hashProc.running = true
     root.startInspect()
@@ -370,7 +427,7 @@ Item {
     root.confirmEnabled = true
     root.confirmTitle = "Install this AppImage?"
     root.confirmDetail = ""
-    root.confirmNote = "Install moves the file into Applications."
+    root.confirmNote = "The original is removed only after a verified copy is in Applications."
     root.confirmButton = "Install"
   }
 
@@ -451,9 +508,7 @@ Item {
     root.canReplace = false
     root.status = replace ? "Updating…" : "Installing…"
     if (installProc.running) installProc.running = false
-    var command = [installBin, root.pendingPath]
-    if (replace) command.push("--replace")
-    installProc.command = command
+    installProc.command = Model.installCommand(installBin, root.pendingPath, replace === true, root.hash)
     installProc.running = true
   }
 
@@ -478,6 +533,7 @@ Item {
       return
     }
     root.mode = "list"
+    root.listMode = "list"
     root.clearConfirm()
     root.status = Model.clip(out.split("\n")[0] || "Installed.", 400)
     refresh()
@@ -539,6 +595,16 @@ Item {
     launchApp(root.apps[root.cursor])
   }
 
+  function activateCursor() {
+    if (root.mode === "hidden") {
+      if (root.cursor < 0 || root.cursor >= root.hiddenApps.length) return
+      var app = root.hiddenApps[root.cursor]
+      if (app && app.payload) considerPath(String(app.payload))
+      return
+    }
+    launchCursor()
+  }
+
   function acceptDialog() {
     if (root.mode === "confirm") {
       if (root.busy || root.inspectPending || !root.confirmEnabled) return
@@ -550,14 +616,14 @@ Item {
   }
 
   function cancelDialog() {
-    root.mode = "list"
+    root.mode = root.listMode === "hidden" ? "hidden" : "list"
     root.clearConfirm()
     root.pendingRemove = null
     inspectProc.running = false
   }
 
   function chromeHeights() {
-    var items = [headerRow, fuseNote, pythonNote, squashfsNote, emptyNote, confirmCol, removeCol, unlistCol, statusText, associationRow, duplicateRow]
+    var items = [headerRow, fuseNote, pythonNote, squashfsNote, emptyNote, hiddenEmpty, confirmCol, removeCol, unlistCol, statusText, associationRow, duplicateRow, hiddenRow]
     var heights = []
     for (var i = 0; i < items.length; i++) {
       var item = items[i]
@@ -569,10 +635,11 @@ Item {
   }
 
   function moveCursor(delta) {
-    if (root.mode !== "list" || root.apps.length === 0) return
+    var rows = root.mode === "hidden" ? root.hiddenApps : root.apps
+    if ((root.mode !== "list" && root.mode !== "hidden") || rows.length === 0) return
     var next = root.cursor + delta
     if (next < 0) next = 0
-    if (next >= root.apps.length) next = root.apps.length - 1
+    if (next >= rows.length) next = rows.length - 1
     root.cursor = next
     Qt.callLater(appList.reveal)
   }
@@ -596,7 +663,17 @@ Item {
     id: listProc
     stdout: StdioCollector { id: listOut; waitForEnd: true }
     onExited: function (code) {
-      Qt.callLater(function () { root.applyList(code, listOut.text) })
+      var text = String(listOut.text || "")
+      Qt.callLater(function () { root.applyList("installed", code, text) })
+    }
+  }
+
+  Process {
+    id: hiddenProc
+    stdout: StdioCollector { id: hiddenOut; waitForEnd: true }
+    onExited: function (code) {
+      var text = String(hiddenOut.text || "")
+      Qt.callLater(function () { root.applyList("hidden", code, text) })
     }
   }
 
@@ -640,15 +717,32 @@ Item {
 
   Process {
     id: hashProc
+    property string startedPath: ""
     stdout: StdioCollector { id: hashOut; waitForEnd: true }
     onExited: function (code) {
+      var started = hashProc.startedPath
+      var hashed = String(hashOut.text || "")
       Qt.callLater(function () {
-        root.hashPending = false
-        if (code === 0) {
-          var hashed = String(hashOut.text || "").trim()
-          var cut = hashed.indexOf(" ")
-          root.hash = cut >= 0 ? hashed.slice(0, cut) : hashed
+        if (started !== root.pendingPath) return
+        if (code !== 0) {
+          root.hashPending = false
+          root.hash = ""
+          return
         }
+        // sha256sum prints "<64 hex>  <path>". Keep the pin only when that
+        // path is the file confirm is showing.
+        var line = hashed.trim().split("\n")[0]
+        var mark = line.indexOf("  ")
+        var digest = mark === 64 ? line.slice(0, mark) : ""
+        var named = mark === 64 ? line.slice(mark + 2) : ""
+        if (named === started && /^[0-9a-f]{64}$/.test(digest)) {
+          root.hashPending = false
+          root.hash = digest
+          return
+        }
+        if (hashProc.running) return
+        root.hashPending = false
+        root.hash = ""
       })
     }
   }
@@ -835,12 +929,12 @@ Item {
         Keys.onUpPressed: function (event) { root.moveCursor(-1); event.accepted = true }
         Keys.onDownPressed: function (event) { root.moveCursor(1); event.accepted = true }
         Keys.onReturnPressed: function (event) {
-          if (root.mode === "list") root.launchCursor()
+          if (root.mode === "list" || root.mode === "hidden") root.activateCursor()
           else root.acceptDialog()
           event.accepted = true
         }
         Keys.onEnterPressed: function (event) {
-          if (root.mode === "list") root.launchCursor()
+          if (root.mode === "list" || root.mode === "hidden") root.activateCursor()
           else root.acceptDialog()
           event.accepted = true
         }
@@ -949,6 +1043,18 @@ Item {
             font.pixelSize: Style.font.body
           }
 
+          Text {
+            id: hiddenEmpty
+            visible: root.mode === "hidden" && root.hiddenApps.length === 0
+            width: parent.width
+            wrapMode: Text.WordWrap
+            textFormat: Text.PlainText
+            text: "No hidden AppImages. Unlist leaves a file here without a launcher."
+            color: root.muted
+            font.family: root.fontFamily
+            font.pixelSize: Style.font.body
+          }
+
           Item {
             id: listFrame
             width: parent.width
@@ -962,8 +1068,9 @@ Item {
             // the viewport is the row count clamped to the room under the card.
             readonly property real rowHeight: Style.space(48)
             readonly property real viewport: {
-              if (root.mode !== "list" || root.apps.length === 0) return 0
-              var content = Model.listContentHeight(root.apps.length, appList.rowHeight, appList.spacing)
+              var count = root.mode === "hidden" ? root.hiddenApps.length : root.apps.length
+              if ((root.mode !== "list" && root.mode !== "hidden") || count === 0) return 0
+              var content = Model.listContentHeight(count, appList.rowHeight, appList.spacing)
               var room = Model.listRoom(root.innerMax, root.chromeHeights(), body.spacing, true)
               return Model.listViewport(content, room)
             }
@@ -985,8 +1092,8 @@ Item {
             boundsBehavior: Flickable.StopAtBounds
             flickableDirection: Flickable.VerticalFlick
             interactive: contentHeight > height + 0.5
-            model: root.apps
-            currentIndex: root.apps.length === 0 ? -1 : root.cursor
+            model: root.mode === "hidden" ? root.hiddenApps : root.apps
+            currentIndex: (root.mode === "hidden" ? root.hiddenApps.length : root.apps.length) === 0 ? -1 : root.cursor
             // If the view itself has focus, accept the keys before Flickable
             // scrolls. The panel handler covers the case where the scope does.
             Keys.priority: Keys.BeforeItem
@@ -994,19 +1101,19 @@ Item {
             Keys.onDownPressed: function (event) { root.moveCursor(1); event.accepted = true }
             Keys.onEscapePressed: function (event) { root.dismiss(); event.accepted = true }
             Keys.onReturnPressed: function (event) {
-              if (root.mode === "list") root.launchCursor()
+              if (root.mode === "list" || root.mode === "hidden") root.activateCursor()
               else root.acceptDialog()
               event.accepted = true
             }
             Keys.onEnterPressed: function (event) {
-              if (root.mode === "list") root.launchCursor()
+              if (root.mode === "list" || root.mode === "hidden") root.activateCursor()
               else root.acceptDialog()
               event.accepted = true
             }
             onCurrentIndexChanged: Qt.callLater(reveal)
             onCountChanged: Qt.callLater(reveal)
             function reveal() {
-              if (root.mode !== "list" || count < 1 || height < 1) return
+              if ((root.mode !== "list" && root.mode !== "hidden") || count < 1 || height < 1) return
               var index = root.cursor
               if (index < 0 || index >= count) return
               positionViewAtIndex(index, ListView.Contain)
@@ -1057,7 +1164,7 @@ Item {
                     width: parent.width
                     textFormat: Text.PlainText
                     text: row.modelData.name
-                    color: root.textColor
+                    color: root.mode === "hidden" ? root.muted : root.textColor
                     font.family: root.fontFamily
                     font.pixelSize: Style.font.body
                     elide: Text.ElideRight
@@ -1084,19 +1191,29 @@ Item {
 
                   TextButton {
                     label: "Open"
+                    visible: root.mode !== "hidden"
                     onClicked: root.launchApp(row.modelData)
                   }
 
                   TextButton {
                     label: "Unlist"
+                    visible: root.mode !== "hidden"
                     enabled: !root.busy
                     onClicked: root.askUnlist(row.modelData)
                   }
 
                   TextButton {
                     label: "Remove"
+                    visible: root.mode !== "hidden"
                     enabled: !root.busy
                     onClicked: root.askRemove(row.modelData)
+                  }
+
+                  TextButton {
+                    label: "Relist"
+                    visible: root.mode === "hidden"
+                    enabled: !root.busy
+                    onClicked: root.considerPath(String(row.modelData.payload || ""))
                   }
                 }
               }
@@ -1366,6 +1483,21 @@ Item {
               checked: root.dropDuplicatesOn
               busy: dedupeProc.running
               onToggled: root.setDropDuplicates(!root.dropDuplicatesOn)
+            }
+          }
+
+          Item {
+            id: hiddenRow
+            width: parent.width
+            height: Style.space(28)
+            visible: root.mode === "list" || root.mode === "hidden"
+
+            TextButton {
+              anchors.right: parent.right
+              anchors.verticalCenter: parent.verticalCenter
+              label: Model.hiddenButtonLabel(root.mode)
+              enabled: !root.busy
+              onClicked: root.toggleHidden()
             }
           }
         }

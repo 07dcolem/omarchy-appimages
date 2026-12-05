@@ -5,6 +5,20 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.1.19 - 2026-12-05
+
+### Fixed
+
+- A local install copies the AppImage into Applications and removes the original only after the published file is verified. Cancel and a failed publish leave the original in place. A file that is already the published payload is not deleted when install fails.
+
+### Added
+
+- Hidden, on the panel, lists AppImages in ~/Applications that this plugin has no launcher for. Relist opens the normal confirm view and writes the launcher and icon through install. `omarchy-appimage-list --unlisted` prints those files.
+
+### Changed
+
+- Copyright lines name Dylan Coleman. The README layout matches the current house style. Plugin version is 0.1.19.
+
 ## 0.1.18 - 2026-12-05
 
 ### Fixed

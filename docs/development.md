@@ -56,11 +56,18 @@ Matches `/usr/share/omarchy/bin`.
   `41 49 02` type-2), not by attempting `--appimage-extract` and reading failure.
 - **`/tmp` is tmpfs on Omarchy.** Extract to a disk-backed temp dir under
   `~/.cache`, not `$TMPDIR`.
-- Payloads live in `~/Applications/` (moved, not copied), launchers in
-  `~/.local/share/applications/`, icons under `~/.local/share/icons/hicolor/`
-  in the size directory matching their real resolution (SVG in `scalable/`,
-  unrecognised sizes fall back to `256x256`). Removal must sweep every size
-  directory, not just one.
+- Payloads live in `~/Applications/`. A local install copies the file to an
+  unpredictable `.payload.staging.*` name in that directory and renames the
+  copy into place. The original is removed only after the published path is a
+  regular file, not a symlink, and the same size and bytes. Cancel and a
+  failed publish leave the original. cleanup may delete the copy. It must not
+  delete the user's file. A file that is already the destination is left in
+  place. `omarchy-appimage-list --unlisted` prints regular, non-symlink
+  `*.AppImage` files directly in that directory that none of this plugin's
+  launchers name. Launchers live in `~/.local/share/applications/`, icons
+  under `~/.local/share/icons/hicolor/` in the size directory matching their
+  real resolution (SVG in `scalable/`, unrecognised sizes fall back to
+  `256x256`). Removal must sweep every size directory, not just one.
 
 ## URL installs
 
@@ -167,8 +174,9 @@ Report each step as pass or fail. Do not edit the scripts to force a pass.
 1. `ldconfig -p | grep libfuse.so.2`. If it is absent, install can still write a
    launcher; launch will fail until `omarchy pkg add fuse2`. Record the magic
    bytes at offset 8 (`od -An -tx1 -j8 -N3`).
-2. Install from a local path. The payload moves to `~/Applications/`, is
-   executable, and the source path is gone.
+2. Install from a local path. The payload is copied to `~/Applications/`, is
+   executable, and the source path is gone only after that copy checks out.
+   Cancel or a failed publish leaves the source.
 3. For a URL, install with `--sha256=<hex>` and `--confirm-exec`. `http://`
    must be rejected before any download. A wrong digest must delete the staging
    file and must not execute it. A missing `--confirm-exec` must not execute it.

@@ -101,7 +101,7 @@ function planFromInspect(data) {
     enabled: true,
     title: "Install this AppImage?",
     detail: "",
-    note: "Install moves the file into Applications.",
+    note: "The original is removed only after a verified copy is in Applications.",
     button: "Install"
   }
   if (!data || data.ok !== true) return install
@@ -129,6 +129,19 @@ function planFromInspect(data) {
       detail: (name || "This app") + " is already this file.",
       note: "",
       button: "Install"
+    }, data)
+  }
+
+  // Relist: the file is already at its destination and no launcher of ours
+  // names it. Install takes the "Already in place" path and does not copy it.
+  if (data.sameFile === true) {
+    return attachWarning({
+      replace: false,
+      enabled: true,
+      title: "Relist this AppImage?",
+      detail: (name || "This file") + " is already in Applications.",
+      note: "Relist writes the launcher and the icon. The file stays where it is.",
+      button: "Relist"
     }, data)
   }
 
@@ -250,4 +263,33 @@ function listViewport(contentHeight, room) {
   var space = positiveSize(room)
   if (content <= 0 || space <= 0) return 0
   return Math.min(content, space)
+}
+
+// Hidden view toggle. Anything other than the hidden list opens it.
+function hiddenToggleMode(mode) {
+  return mode === "hidden" ? "list" : "hidden"
+}
+
+function hiddenButtonLabel(mode) {
+  return mode === "hidden" ? "Back" : "Hidden"
+}
+
+// close: leave the panel. list or hidden: that list is what Esc returns to.
+// A confirm opened from Hidden returns to Hidden.
+function escapeMode(mode, listMode) {
+  if (mode === "list") return "close"
+  if (mode === "hidden") return "list"
+  if (listMode === "hidden") return "hidden"
+  return "list"
+}
+
+// Local install pins the digest the panel showed. A missing or unfinished
+// hash is not a pin. Replace stays a separate flag. The path is last.
+function installCommand(installBin, path, replace, hash) {
+  var command = [String(installBin || "")]
+  if (replace === true) command.push("--replace")
+  var digest = String(hash || "")
+  if (/^[0-9a-f]{64}$/.test(digest)) command.push("--sha256=" + digest)
+  command.push(String(path || ""))
+  return command
 }

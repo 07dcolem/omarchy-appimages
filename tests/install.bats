@@ -723,8 +723,8 @@ teardown() { harness_teardown; }
 @test "install: an icon that cannot be installed does not strand the payload" {
   make_appimage "$HOME/Downloads/Foo.AppImage" --name "Foo"
   # Block only the size subdirectory, not $ICON_BASE itself: install creates
-  # the base early, before the payload moves, so breaking that would fail for a
-  # different reason. The 1x1 fixture icon resolves to the 256x256 fallback.
+  # the base early, before the payload is published, so breaking that would
+  # fail for a different reason. The 1x1 fixture icon resolves to 256x256.
   rm -rf "$ICON_BASE/256x256"
   : >"$ICON_BASE/256x256"
 
@@ -1116,4 +1116,204 @@ PY
   run omarchy-appimage-install --inspect "$HOME/Downloads/Missing.AppImage"
   [ "$status" -ne 0 ]
   [[ $output == *"No such file"* ]]
+}
+
+# A PATH stand-in, not a switch in the installer. It runs the real cp or mv,
+# then signals the installer at that step.
+signal_on_staging() {
+  local tool="$1" dir="$TESTROOT/signal-bin"
+  mkdir -p "$dir"
+  cat >"$dir/$tool" <<EOF
+#!/bin/bash
+for arg in "\$@"; do
+  case \$arg in
+  *.payload.staging.*)
+    /usr/bin/$tool "\$@"
+    kill -TERM "\$PPID"
+    exit 0
+    ;;
+  esac
+done
+exec /usr/bin/$tool "\$@"
+EOF
+  chmod +x "$dir/$tool"
+  printf '%s' "$dir"
+}
+
+@test "install: cancel during the staging copy leaves the original and no staging file" {
+  make_appimage "$HOME/Downloads/Foo.AppImage" --name "Foo"
+  local before dir
+  before=$(sha256sum -- "$HOME/Downloads/Foo.AppImage" | awk 'NR==1 { print $1 }')
+  dir=$(signal_on_staging cp)
+  run env PATH="$dir:$PATH" omarchy-appimage-install "$HOME/Downloads/Foo.AppImage"
+  [ "$status" -eq 130 ]
+  [ -e "$HOME/Downloads/Foo.AppImage" ]
+  [ "$(sha256sum -- "$HOME/Downloads/Foo.AppImage" | awk 'NR==1 { print $1 }')" = "$before" ]
+  [ ! -e "$APPS_DIR/Foo.AppImage" ]
+  [ ! -e "$DESKTOP_DIR/Foo.desktop" ]
+  [ -z "$(find "$APPS_DIR" -name '.payload.staging.*' -print -quit)" ]
+}
+
+@test "install: cancel after publish leaves the original in place" {
+  make_appimage "$HOME/Downloads/Foo.AppImage" --name "Foo"
+  local before dir
+  before=$(sha256sum -- "$HOME/Downloads/Foo.AppImage" | awk 'NR==1 { print $1 }')
+  dir=$(signal_on_staging mv)
+  run env PATH="$dir:$PATH" omarchy-appimage-install "$HOME/Downloads/Foo.AppImage"
+  [ "$status" -eq 130 ]
+  [ -e "$HOME/Downloads/Foo.AppImage" ]
+  [ "$(sha256sum -- "$HOME/Downloads/Foo.AppImage" | awk 'NR==1 { print $1 }')" = "$before" ]
+  [ -e "$APPS_DIR/Foo.AppImage" ]
+  [ "$(sha256sum -- "$APPS_DIR/Foo.AppImage" | awk 'NR==1 { print $1 }')" = "$before" ]
+  [ ! -e "$DESKTOP_DIR/Foo.desktop" ]
+  [ -z "$(find "$APPS_DIR" -name '.payload.staging.*' -print -quit)" ]
+}
+
+@test "install: a directory at the destination leaves the original and no staging file" {
+  make_appimage "$HOME/Downloads/Foo.AppImage" --name "Foo"
+  local before
+  before=$(sha256sum -- "$HOME/Downloads/Foo.AppImage" | awk 'NR==1 { print $1 }')
+  mkdir -p "$APPS_DIR/Foo.AppImage"
+  run omarchy-appimage-install "$HOME/Downloads/Foo.AppImage"
+  [ "$status" -ne 0 ]
+  [[ $output == *"Could not publish"* ]]
+  [ -e "$HOME/Downloads/Foo.AppImage" ]
+  [ "$(sha256sum -- "$HOME/Downloads/Foo.AppImage" | awk 'NR==1 { print $1 }')" = "$before" ]
+  [ -d "$APPS_DIR/Foo.AppImage" ]
+  [ ! -e "$DESKTOP_DIR/Foo.desktop" ]
+  [ -z "$(find "$APPS_DIR" -name '.payload.staging.*' -print -quit)" ]
+}
+
+@test "install: a read-only Applications directory leaves the original untouched" {
+  make_appimage "$HOME/Downloads/Foo.AppImage" --name "Foo"
+  local before mode
+  before=$(sha256sum -- "$HOME/Downloads/Foo.AppImage" | awk 'NR==1 { print $1 }')
+  mode=$(stat -c '%a' -- "$HOME/Downloads/Foo.AppImage")
+  chmod a-w "$APPS_DIR"
+  run omarchy-appimage-install "$HOME/Downloads/Foo.AppImage"
+  local status_install=$status
+  chmod u+w "$APPS_DIR"
+  [ "$status_install" -ne 0 ]
+  [ -e "$HOME/Downloads/Foo.AppImage" ]
+  [ "$(stat -c '%a' -- "$HOME/Downloads/Foo.AppImage")" = "$mode" ]
+  [ "$(sha256sum -- "$HOME/Downloads/Foo.AppImage" | awk 'NR==1 { print $1 }')" = "$before" ]
+  [ ! -e "$DESKTOP_DIR/Foo.desktop" ]
+  [ -z "$(find "$APPS_DIR" -name '.payload.staging.*' -print -quit)" ]
+}
+
+@test "install: removes the original only after the published file matches it" {
+  make_appimage "$HOME/Downloads/Foo.AppImage" --name "Foo"
+  local before
+  before=$(sha256sum -- "$HOME/Downloads/Foo.AppImage" | awk 'NR==1 { print $1 }')
+  run omarchy-appimage-install "$HOME/Downloads/Foo.AppImage"
+  [ "$status" -eq 0 ]
+  [[ $output == *"Moved"* ]]
+  [ ! -e "$HOME/Downloads/Foo.AppImage" ]
+  [ -x "$APPS_DIR/Foo.AppImage" ]
+  [ ! -L "$APPS_DIR/Foo.AppImage" ]
+  [ "$(sha256sum -- "$APPS_DIR/Foo.AppImage" | awk 'NR==1 { print $1 }')" = "$before" ]
+  [ -z "$(find "$APPS_DIR" -name '.payload.staging.*' -print -quit)" ]
+}
+
+@test "install: a wrong confirmed digest does not publish or remove the original" {
+  make_appimage "$HOME/Downloads/Foo.AppImage" --name "Foo"
+  local before
+  before=$(sha256sum -- "$HOME/Downloads/Foo.AppImage" | awk 'NR==1 { print $1 }')
+  run omarchy-appimage-install --sha256=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef \
+    "$HOME/Downloads/Foo.AppImage"
+  [ "$status" -ne 0 ]
+  [[ $output == *"SHA-256 mismatch"* ]]
+  [ -e "$HOME/Downloads/Foo.AppImage" ]
+  [ "$(sha256sum -- "$HOME/Downloads/Foo.AppImage" | awk 'NR==1 { print $1 }')" = "$before" ]
+  [ ! -e "$APPS_DIR/Foo.AppImage" ]
+  [ ! -e "$DESKTOP_DIR/Foo.desktop" ]
+  [ -z "$(find "$APPS_DIR" -name '.payload.staging.*' -print -quit)" ]
+}
+
+@test "install: a local file ignores OMARCHY_APPIMAGE_SHA256" {
+  make_appimage "$HOME/Downloads/Foo.AppImage" --name "Foo"
+  run env OMARCHY_APPIMAGE_SHA256=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef \
+    omarchy-appimage-install "$HOME/Downloads/Foo.AppImage"
+  [ "$status" -eq 0 ]
+  [[ $output == *"Moved"* ]]
+  [ ! -e "$HOME/Downloads/Foo.AppImage" ]
+  [ -x "$APPS_DIR/Foo.AppImage" ]
+}
+
+@test "install: a confirmed digest must match the published file" {
+  make_appimage "$HOME/Downloads/Foo.AppImage" --name "Foo"
+  local before
+  before=$(sha256sum -- "$HOME/Downloads/Foo.AppImage" | awk 'NR==1 { print $1 }')
+  run omarchy-appimage-install --sha256="$before" "$HOME/Downloads/Foo.AppImage"
+  [ "$status" -eq 0 ]
+  [ ! -e "$HOME/Downloads/Foo.AppImage" ]
+  [ "$(sha256sum -- "$APPS_DIR/Foo.AppImage" | awk 'NR==1 { print $1 }')" = "$before" ]
+}
+
+@test "install: failing to remove the original still finishes the install" {
+  make_appimage "$HOME/Downloads/Foo.AppImage" --name "Foo"
+  chmod a-w "$HOME/Downloads"
+  run omarchy-appimage-install "$HOME/Downloads/Foo.AppImage"
+  local status_install=$status
+  chmod u+w "$HOME/Downloads"
+  [ "$status_install" -eq 0 ]
+  [[ $output == *"Could not remove the original"* ]]
+  [ -e "$HOME/Downloads/Foo.AppImage" ]
+  [ -x "$APPS_DIR/Foo.AppImage" ]
+  [ -f "$DESKTOP_DIR/Foo.desktop" ]
+  cmp -s "$HOME/Downloads/Foo.AppImage" "$APPS_DIR/Foo.AppImage"
+}
+
+@test "install: --replace of a file already in Applications keeps that file" {
+  make_appimage "$APPS_DIR/Old.AppImage" --name "Same App" --version "1.0"
+  omarchy-appimage-install "$APPS_DIR/Old.AppImage"
+  make_appimage "$APPS_DIR/New.AppImage" --name "Same App" --version "2.0"
+  local inode
+  inode=$(stat -c '%i' -- "$APPS_DIR/New.AppImage")
+  run omarchy-appimage-install --replace "$APPS_DIR/New.AppImage"
+  [ "$status" -eq 0 ]
+  [[ $output == *"Already in place"* ]]
+  [ "$(stat -c '%i' -- "$APPS_DIR/New.AppImage")" = "$inode" ]
+  [ ! -e "$APPS_DIR/Old.AppImage" ]
+  [ "$(desktop_key "$DESKTOP_DIR/Same App.desktop" X-AppImage-Version)" = "2.0" ]
+}
+
+@test "install: a wrong digest does not remove a file that is already the payload" {
+  make_appimage "$APPS_DIR/Old.AppImage" --name "Same App" --version "1.0"
+  omarchy-appimage-install "$APPS_DIR/Old.AppImage"
+  make_appimage "$APPS_DIR/New.AppImage" --name "Same App" --version "2.0"
+  local inode
+  inode=$(stat -c '%i' -- "$APPS_DIR/New.AppImage")
+  run omarchy-appimage-install --replace --sha256=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef \
+    "$APPS_DIR/New.AppImage"
+  [ "$status" -ne 0 ]
+  [ "$(stat -c '%i' -- "$APPS_DIR/New.AppImage")" = "$inode" ]
+  [ -e "$APPS_DIR/Old.AppImage" ]
+  [ "$(desktop_key "$DESKTOP_DIR/Same App.desktop" X-AppImage-Version)" = "1.0" ]
+}
+
+@test "install: replacing the installed file itself leaves that file in place" {
+  make_appimage "$HOME/Downloads/Foo.AppImage" --name "Foo" --version "1.0"
+  omarchy-appimage-install "$HOME/Downloads/Foo.AppImage"
+  local inode
+  inode=$(stat -c '%i' -- "$APPS_DIR/Foo.AppImage")
+  run omarchy-appimage-install --replace "$APPS_DIR/Foo.AppImage"
+  [ "$status" -eq 0 ]
+  [[ $output == *"Already in place"* ]]
+  [ "$(stat -c '%i' -- "$APPS_DIR/Foo.AppImage")" = "$inode" ]
+  [ -f "$DESKTOP_DIR/Foo.desktop" ]
+}
+
+@test "install: a hard link of the previous payload is not the only copy we delete" {
+  make_appimage "$APPS_DIR/Old.AppImage" --name "Same App" --version "1.0"
+  omarchy-appimage-install "$APPS_DIR/Old.AppImage"
+  ln "$APPS_DIR/Old.AppImage" "$HOME/Downloads/New.AppImage"
+  run omarchy-appimage-install --replace "$HOME/Downloads/New.AppImage"
+  [ "$status" -eq 0 ]
+  [ -e "$APPS_DIR/New.AppImage" ]
+  [ ! -L "$APPS_DIR/New.AppImage" ]
+  [ ! -e "$HOME/Downloads/New.AppImage" ]
+  [ ! -e "$APPS_DIR/Old.AppImage" ]
+  [ -f "$DESKTOP_DIR/Same App.desktop" ]
+  [ "$(desktop_key "$DESKTOP_DIR/Same App.desktop" X-AppImage-Version)" = "1.0" ]
 }

@@ -7,11 +7,29 @@
 # written by omarchy-appimage-install.
 # A row qualifies when Exec names omarchy-launch-appimage and X-AppImage-Payload
 # is set. desktop_payload_path stays in step with the copy in omarchy-appimage-remove.
+# --unlisted prints the same object for *.AppImage files directly in
+# ~/Applications that no such launcher names.
 
 set -e
 
 ICON_BASE="$HOME/.local/share/icons/hicolor"
 DESKTOP_DIR="$HOME/.local/share/applications"
+APPIMAGE_DIR="$HOME/Applications"
+# Same bound as omarchy-appimage-remove. The scan stops; it does not sort first.
+UNLISTED_MAX=400
+
+# --unlisted prints AppImages in Applications that none of our launchers name.
+# A duplicate-suppressed launcher still has X-AppImage-Payload, so that file
+# stays listed.
+UNLISTED=false
+if [[ $# -gt 0 ]]; then
+  if [[ $# -eq 1 && $1 == --unlisted ]]; then
+    UNLISTED=true
+  else
+    echo "Usage: omarchy-appimage-list [--unlisted]" >&2
+    exit 1
+  fi
+fi
 
 desktop_unescape() {
   local value="$1"
@@ -27,6 +45,19 @@ desktop_payload_path() {
   payload=$(sed -n 's/^X-AppImage-Payload=//p' "$1" | head -1)
   [[ $payload == "\\s"* ]] && payload=" ${payload#\\s}"
   printf '%s' "${payload//\\\\/\\}"
+}
+
+# The filename is the only name we have before install reads the bundle.
+# Reject the same characters install rejects in a launcher name, and dotfiles
+# such as .payload.staging.* (those do not end in .AppImage; this still
+# rejects .Hidden.AppImage).
+plain_appimage_name() {
+  local base="$1" stem
+  [[ $base == *.AppImage && $base != .* ]] || return 1
+  [[ $base != */* && $base != *[$'\t\n\r']* ]] || return 1
+  stem=${base%.AppImage}
+  [[ -n $stem && $stem != "." && $stem != ".." && $stem != */* ]] || return 1
+  [[ $stem != *[$'\t\n\r']* ]] || return 1
 }
 
 resolve_icon() {
@@ -48,6 +79,7 @@ command -v jq >/dev/null || {
 
 rows=$(mktemp)
 trap 'rm -f "$rows"' EXIT
+declare -A LISTED=()
 
 if [[ -d $DESKTOP_DIR ]]; then
   while IFS= read -r -d '' file; do
@@ -56,6 +88,10 @@ if [[ -d $DESKTOP_DIR ]]; then
     grep -q 'omarchy-launch-appimage' "$file" || continue
     payload=$(desktop_payload_path "$file")
     [[ -n $payload ]] || continue
+    if [[ $UNLISTED == true ]]; then
+      LISTED["$payload"]=1
+      continue
+    fi
     name=$(basename "${file%.desktop}")
     comment=$(desktop_unescape "$(sed -n 's/^Comment=//p' "$file" | head -1)")
     icon=$(resolve_icon "$file")
@@ -67,6 +103,23 @@ if [[ -d $DESKTOP_DIR ]]; then
       --arg icon "$icon" \
       '{name:$name,comment:$comment,payload:$payload,desktop:$desktop,icon:$icon}' >>"$rows"
   done < <(find "$DESKTOP_DIR" -name '*.desktop' -print0 2>/dev/null)
+fi
+
+# Direct children only. Do not open the file: a fifo must not block this scan.
+if [[ $UNLISTED == true && -d $APPIMAGE_DIR && ! -L $APPIMAGE_DIR ]]; then
+  count=0
+  while IFS= read -r -d '' file; do
+    [[ $count -ge $UNLISTED_MAX ]] && break
+    [[ -f $file && ! -L $file ]] || continue
+    base=$(basename -- "$file")
+    plain_appimage_name "$base" || continue
+    [[ -n ${LISTED["$file"]+x} ]] && continue
+    jq -nc \
+      --arg name "${base%.AppImage}" \
+      --arg payload "$file" \
+      '{name:$name,comment:"",payload:$payload,desktop:"",icon:""}' >>"$rows"
+    count=$((count + 1))
+  done < <(find -P "$APPIMAGE_DIR" -mindepth 1 -maxdepth 1 -type f -name '*.AppImage' -print0 2>/dev/null || true)
 fi
 
 if [[ -s $rows ]]; then
