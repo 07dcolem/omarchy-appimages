@@ -22,8 +22,13 @@ ICON_BASE="$HOME/.local/share/icons/hicolor"
 DESKTOP_DIR="$HOME/.local/share/applications"
 
 # 500 MiB, for a URL download only. The local preview does not use this number.
-# curl refuses a larger Content-Length and stops a body past the cap.
+# curl --max-filesize honours a declared Content-Length only. The download
+# pipe also stops the body at this cap. A test may lower the cap, not raise it.
 URL_MAX_BYTES=524288000
+if [[ ${OMARCHY_APPIMAGE_URL_MAX_BYTES-} =~ ^[1-9][0-9]{0,8}$ ]] \
+  && ((10#$OMARCHY_APPIMAGE_URL_MAX_BYTES < URL_MAX_BYTES)); then
+  URL_MAX_BYTES=$((10#$OMARCHY_APPIMAGE_URL_MAX_BYTES))
+fi
 URL_CONNECT_TIMEOUT=15
 URL_MAX_TIME=120
 
@@ -104,6 +109,8 @@ payload_in_use() {
   local wanted="$1" ignore="${2-}" file
   [[ -d $DESKTOP_DIR ]] || return 1
   while IFS= read -r -d '' file; do
+    # A fifo here would block grep with no deadline. Symlinks are not ours.
+    [[ -f $file && ! -L $file ]] || continue
     [[ -n $ignore && $file == "$ignore" ]] && continue
     grep -q '^Exec=.*omarchy-launch-appimage' "$file" || continue
     [[ $(desktop_payload_path "$file") == "$wanted" ]] && return 0
@@ -589,6 +596,9 @@ METADATA_WARNING=""
 # The supervised --appimage-extract, when one is running. Cancel and timeout
 # kill this process group, not only the installer Quickshell started.
 EXTRACT_PID=""
+# Spawn-window trap only. A signal handler here must not wait or exit: the pid
+# is published first, then on_cancel runs. Not local, so the trap can see it.
+CANCEL_PENDING=0
 # Hard deadline for a confirmed extract. A wedged runtime must not hold Install.
 EXTRACT_LIMIT=120
 if [[ -n ${OMARCHY_APPIMAGE_EXTRACT_TIMEOUT-} ]]; then
@@ -661,7 +671,10 @@ trap cleanup EXIT
 # supervisor cannot be started, and the extract status otherwise. The bash
 # below stays pid 1 and does not exec the payload. setpriv kills unshare if
 # this installer is killed outright, which is what happens when the panel's
-# Process is destroyed without delivering this trap.
+# Process is destroyed without delivering this trap. A cancel between the
+# fork and EXTRACT_PID is only recorded, then honored once the pid is known.
+# After parent-death is armed, the child exits before unshare unless this
+# installer is still its parent.
 run_bounded_extract() {
   local file=$1
   local dir=$2
@@ -674,15 +687,21 @@ run_bounded_extract() {
     return 127
   fi
 
+  CANCEL_PENDING=0
+  trap 'CANCEL_PENDING=1' INT TERM HUP
+
   # Monitor mode puts the background supervisor in its own process group.
   # pid 1 traps TERM so a group signal stops the namespace without waiting
   # for the payload, which is not required to honour TERM (pid 1 ignores it
   # unless it has a handler, and a foreground wait would defer that handler).
   set -m
-  # SC2016: $1, $2, and $! belong to the inner bash, which is pid 1.
+  # SC2016: $PPID, $1, $@, and the pid-1 script's $1, $2, and $! are not this shell's.
   # shellcheck disable=SC2016
   /usr/bin/setpriv --pdeathsig SIGKILL -- \
-    /usr/bin/unshare --user --map-root-user --pid --fork --mount-proc --kill-child -- \
+    /usr/bin/bash -c \
+    '[ "$PPID" = "$1" ] || exit 1; shift; exec /usr/bin/unshare "$@"' \
+    _ "$$" \
+    --user --map-root-user --pid --fork --mount-proc --kill-child -- \
     /usr/bin/bash -c \
     'trap "exit 143" TERM INT HUP; cd "$1" || exit 1; "$2" --appimage-extract & wait "$!"' \
     _ "$dir" "$file" \
@@ -690,6 +709,10 @@ run_bounded_extract() {
   pid=$!
   set +m
   EXTRACT_PID=$pid
+  trap on_cancel INT TERM HUP
+  if [[ $CANCEL_PENDING == 1 ]]; then
+    on_cancel
+  fi
 
   start=$SECONDS
   while kill -0 -- "$pid" 2>/dev/null; do
@@ -736,6 +759,10 @@ if [[ -n $scheme ]]; then
   make_secure_staging
   echo "Downloading $FILENAME..."
   # HTTPS only, including redirects. Caps: 15s to connect, 120s total, 500 MiB.
+  # head cuts a chunked body; --max-filesize does not see one.
+  download_status=0
+  set +e
+  set -o pipefail
   curl \
     --fail \
     --location \
@@ -746,11 +773,30 @@ if [[ -n $scheme ]]; then
     --max-time "$URL_MAX_TIME" \
     --max-filesize "$URL_MAX_BYTES" \
     --progress-bar \
-    -o "$STAGING" \
+    -o - \
     -- \
-    "$SOURCE"
+    "$SOURCE" \
+    | /usr/bin/head -c $((URL_MAX_BYTES + 1)) >"$STAGING"
+  download_status=$?
+  set +o pipefail
+  set -e
 
-  ACTUAL_SHA=$(sha256sum -- "$STAGING") || exit 1
+  downloaded_bytes=$(stat -c '%s' -- "$STAGING" 2>/dev/null || printf '0')
+  if [[ $downloaded_bytes =~ ^[0-9]+$ ]] && ((downloaded_bytes > URL_MAX_BYTES)); then
+    rm -f -- "$STAGING"
+    STAGING=""
+    if [[ -n $STAGE_DIR && $STAGE_DIR == "$APPIMAGE_DIR"/.download.* && -d $STAGE_DIR ]]; then
+      rm -rf -- "$STAGE_DIR"
+    fi
+    STAGE_DIR=""
+    echo "Download exceeded the size cap and was deleted." >&2
+    exit 1
+  fi
+  if ((download_status != 0)); then
+    exit "$download_status"
+  fi
+
+  ACTUAL_SHA=$(/usr/bin/sha256sum -- "$STAGING") || exit 1
   ACTUAL_SHA=${ACTUAL_SHA%% *}
   if ! sha256_matches "$EXPECTED_SHA" "$ACTUAL_SHA"; then
     rm -f "$STAGING"
@@ -964,8 +1010,10 @@ if [[ $SOURCE_FILE -ef $TARGET ]]; then
   echo "Already in place: $TARGET"
 else
   if [[ $DOWNLOADED == false ]]; then
-    STAGING="$APPIMAGE_DIR/.$(basename "$TARGET").staging.$$"
-    mv "$SOURCE_FILE" "$STAGING"
+    # Same directory as the final name, so the publish below is a rename.
+    # The name is unpredictable: a $$ suffix is not.
+    STAGING=$(mktemp "$APPIMAGE_DIR/.payload.staging.XXXXXX")
+    mv -- "$SOURCE_FILE" "$STAGING"
   fi
   mv "$STAGING" "$TARGET"
   STAGING=""
@@ -1003,8 +1051,13 @@ if [[ -d $WORKDIR/squashfs-root ]]; then
     ICON_SRC=$(find "$WORKDIR/squashfs-root" -name "$ICON_KEY.png" -type f -printf '%s %p\n' 2>/dev/null \
       | sort -rn | head -1 | cut -d' ' -f2-)
   fi
-  if [[ -z $ICON_SRC && -e $WORKDIR/squashfs-root/.DirIcon ]]; then
-    ICON_SRC=$(readlink -f "$WORKDIR/squashfs-root/.DirIcon")
+  if [[ -z $ICON_SRC ]] && { [[ -e $WORKDIR/squashfs-root/.DirIcon ]] || [[ -L $WORKDIR/squashfs-root/.DirIcon ]]; }; then
+    # A bundle symlink can point outside the extract. Copy only a regular
+    # file whose canonical path stays under squashfs-root.
+    icon_real=$(readlink -f -- "$WORKDIR/squashfs-root/.DirIcon" 2>/dev/null || true)
+    if [[ $icon_real == "$WORKDIR/squashfs-root/"* && -f $icon_real ]]; then
+      ICON_SRC=$icon_real
+    fi
   fi
 fi
 

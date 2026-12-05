@@ -9,4 +9,8 @@ for arg in "$@"; do
 done
 [[ -n ${CURL_FAIL-} ]] && exit 22
 [[ -n $out && -n ${CURL_FIXTURE-} ]] || exit 1
-cp "$CURL_FIXTURE" "$out"
+if [[ $out == "-" ]]; then
+  cat -- "$CURL_FIXTURE"
+else
+  cp -- "$CURL_FIXTURE" "$out"
+fi

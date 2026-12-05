@@ -123,7 +123,8 @@ Matches `/usr/share/omarchy/bin`.
   reads a type-2 desktop entry with `/usr/bin/python3` and `/usr/bin/unsquashfs -o`
   on the already-opened file. It does not copy the bundle to `/tmp`, run the
   file, move it, or mark it executable. There is no whole-file size cap on that
-  read. `URL_MAX_BYTES` (500 MiB) applies only to `curl --max-filesize`.
+  read. `URL_MAX_BYTES` (500 MiB) applies to `curl --max-filesize` and to the
+  download body, which is cut at the same cap when the length is not declared.
   A missing program is named in the panel, with `omarchy pkg add`. Confirm shows
   the reader's reason when the preview fails, including on an update. When
   `X-AppImage-Version` is missing, the version shown there may be a filename
@@ -134,10 +135,12 @@ Matches `/usr/share/omarchy/bin`.
   `--appimage-extract` after the click, supervised with a 120 second deadline.
   A bash the installer still controls stays pid 1 of a new pid namespace and
   does not exec the payload. Timeout and cancel signal that process group.
-  If the installer is killed, the kernel kills the namespace, including a
-  descendant that called setsid. Failed start, timeout, and a normal exit
-  remove a partial extract. Do not make the plugin run
-  `omarchy pkg add`.
+  A cancel before the supervisor pid is known is recorded and then stops that
+  group. After parent-death is armed, the child exits before unshare unless
+  its parent is still this installer. If the installer is killed after that,
+  the kernel kills the namespace, including a descendant that called setsid.
+  Failed start, timeout, and a normal exit remove a partial extract. Do not
+  make the plugin run `omarchy pkg add`.
 
 ## Testing
 

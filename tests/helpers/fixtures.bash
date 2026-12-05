@@ -153,6 +153,11 @@ make_appimage() {
     echo '  if [[ -n ${APPIMAGE_EXTRACT_MISSING-} ]]; then'
     echo '    exec /nonexistent-omarchy-appimage-extract'
     echo '  fi'
+    echo '  if [[ -n ${APPIMAGE_EXTRACT_ESCAPE_ICON-} ]]; then'
+    echo '    mkdir -p squashfs-root'
+    echo '    ln -sfn -- "$APPIMAGE_EXTRACT_ESCAPE_ICON" squashfs-root/.DirIcon'
+    echo '    exit 0'
+    echo '  fi'
     if ((type == 1)) || ((refuse_extract)); then
       # Type-1 bundles have no --appimage-extract at all; --refuse-extract fakes
       # a type-2 bundle that cannot be extracted, as happens without FUSE.

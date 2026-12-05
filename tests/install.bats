@@ -244,6 +244,18 @@ teardown() { harness_teardown; }
   [[ $log == *"-o "* ]]
 }
 
+@test "install: a download larger than the byte cap is deleted" {
+  make_appimage "$TESTROOT/remote-payload" --name "Remote App"
+  sha=$(sha256sum -- "$TESTROOT/remote-payload" | awk 'NR==1 { print $1 }')
+  run env CURL_FIXTURE="$TESTROOT/remote-payload" OMARCHY_APPIMAGE_URL_MAX_BYTES=32 \
+    omarchy-appimage-install --sha256="$sha" --confirm-exec \
+    "https://example.com/Bar.AppImage"
+  [ "$status" -ne 0 ]
+  [[ $output == *"exceeded the size cap"* ]]
+  [ ! -e "$APPS_DIR/Bar.AppImage" ]
+  [ -z "$(ls -A "$APPS_DIR")" ]
+}
+
 @test "install: OMARCHY_APPIMAGE_SHA256 satisfies the digest requirement" {
   make_appimage "$TESTROOT/remote-payload" --name "Remote App"
   sha=$(sha256sum -- "$TESTROOT/remote-payload" | awk 'NR==1 { print $1 }')
@@ -497,6 +509,48 @@ teardown() { harness_teardown; }
   [ -f "$DESKTOP_DIR/Foo.desktop" ]
 }
 
+@test "install: a startup cancel is recorded before the supervisor pid is published" {
+  local src record spawn published restored honored
+  src=$(sed -n '/^run_bounded_extract()/,/^}/p' "$REPO_ROOT/bin/omarchy-appimage-install")
+  ! grep -q 'OMARCHY_APPIMAGE_EXTRACT_CANCEL_AFTER_SPAWN' "$REPO_ROOT/bin/omarchy-appimage-install"
+  record=${src%%"trap 'CANCEL_PENDING=1' INT TERM HUP"*}
+  spawn=${src%%'/usr/bin/setpriv --pdeathsig SIGKILL'*}
+  published=${src%%'EXTRACT_PID=$pid'*}
+  restored=${src%%'trap on_cancel INT TERM HUP'*}
+  honored=${src%%'CANCEL_PENDING == 1'*}
+  [ "$record" != "$src" ]
+  [ "$spawn" != "$src" ]
+  [ "$published" != "$src" ]
+  [ "$restored" != "$src" ]
+  [ "$honored" != "$src" ]
+  [ "${#record}" -lt "${#spawn}" ]
+  [ "${#spawn}" -lt "${#published}" ]
+  [ "${#published}" -lt "${#restored}" ]
+  [ "${#restored}" -lt "${#honored}" ]
+}
+
+@test "install: the parent-death guard exits before unshare on a wrong pid" {
+  local marker=$TESTROOT/guard-ran src before
+  # Same one-liner as the installer. Pid 1 is not this shell, so the guard
+  # must exit before unshare runs the touch.
+  run /usr/bin/setpriv --pdeathsig SIGKILL -- \
+    /usr/bin/bash -c '[ "$PPID" = "$1" ] || exit 1; shift; exec /usr/bin/unshare "$@"' \
+    _ 1 \
+    --user --map-root-user --pid --fork --mount-proc --kill-child -- \
+    /usr/bin/bash -c 'touch "$1"' _ "$marker"
+  [ "$status" -eq 1 ]
+  [ ! -e "$marker" ]
+
+  ! grep -q 'OMARCHY_APPIMAGE_EXTRACT_EXPECT_PPID' "$REPO_ROOT/bin/omarchy-appimage-install"
+  src=$(sed -n '/^run_bounded_extract()/,/^}/p' "$REPO_ROOT/bin/omarchy-appimage-install")
+  [[ $src == *'[ "$PPID" = "$1" ] || exit 1; shift; exec /usr/bin/unshare "$@"'* ]]
+  [[ $src == *'_ "$$"'* ]]
+  # The availability check names unshare first. This is the spawn: the
+  # parent check is ahead of the unshare it execs.
+  before=${src#*'[ "$PPID" = "$1" ] || exit 1'}
+  [[ $before == *'/usr/bin/unshare'* ]]
+}
+
 @test "install: the interactive picker supplies the path without typing" {
   make_appimage "$HOME/Downloads/Picked.AppImage" --name "Picked App"
   GUM_FILE="$HOME/Downloads/Picked.AppImage" run omarchy-appimage-install
@@ -652,6 +706,18 @@ teardown() { harness_teardown; }
   [ -z "$(find "$ICON_BASE" -name 'foo.DirIcon')" ]
   [ -n "$(find "$ICON_BASE" -name 'foo.png' -type f)" ]
   [ "$(desktop_key "$DESKTOP_DIR/Foo.desktop" Icon)" = "foo" ]
+}
+
+@test "install: an icon symlink outside the extract is not installed" {
+  make_appimage "$HOME/Downloads/Foo.AppImage" --name "Foo"
+  sentinel="$TESTROOT/not-an-icon"
+  printf 'sentinel-bytes\n' >"$sentinel"
+  run env APPIMAGE_EXTRACT_ESCAPE_ICON="$sentinel" \
+    omarchy-appimage-install "$HOME/Downloads/Foo.AppImage"
+  [ "$status" -eq 0 ]
+  [ "$(desktop_key "$DESKTOP_DIR/Foo.desktop" Icon)" = "application-x-executable" ]
+  [ "$(cat "$sentinel")" = "sentinel-bytes" ]
+  ! grep -R -q sentinel-bytes "$ICON_BASE"
 }
 
 @test "install: an icon that cannot be installed does not strand the payload" {

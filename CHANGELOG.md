@@ -5,6 +5,19 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.1.18 - 2026-12-05
+
+### Fixed
+
+- A cancel that arrives while `--appimage-extract` is starting is recorded, then the supervisor is stopped once its pid is known. After parent-death is armed, the supervisor exits before it creates the extract namespace unless this installer is still its parent. A descendant that called setsid does not keep running when the installer is cancelled or killed in that window.
+- A URL download stops at 500 MiB even when the server sends no Content-Length. The digest is computed with `/usr/bin/sha256sum`.
+- An icon symlink that points outside the extracted bundle is not copied into the icon theme.
+- A local payload is staged under an unpredictable name in Applications before it is renamed into place.
+
+### Changed
+
+- Plugin version is 0.1.18.
+
 ## 0.1.17 - 2026-12-05
 
 ### Fixed

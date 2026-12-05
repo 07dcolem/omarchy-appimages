@@ -51,6 +51,8 @@ trap 'rm -f "$rows"' EXIT
 
 if [[ -d $DESKTOP_DIR ]]; then
   while IFS= read -r -d '' file; do
+    # A fifo here would block grep with no deadline. Symlinks are not ours.
+    [[ -f $file && ! -L $file ]] || continue
     grep -q 'omarchy-launch-appimage' "$file" || continue
     payload=$(desktop_payload_path "$file")
     [[ -n $payload ]] || continue

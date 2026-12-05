@@ -225,7 +225,7 @@ Item {
     if (!root.opened || dedupeProc.running) return
     dedupeProc.out = ""
     dedupeProc.err = ""
-    dedupeProc.command = ["env", "OMARCHY_REMOVE_NOTIFY=false", removeBin, flag]
+    dedupeProc.command = ["/usr/bin/env", "OMARCHY_REMOVE_NOTIFY=false", removeBin, flag]
     dedupeProc.running = true
   }
 
@@ -358,7 +358,7 @@ Item {
     root.inspectPending = true
     root.mode = "confirm"
     if (hashProc.running) hashProc.running = false
-    hashProc.command = ["sha256sum", path]
+    hashProc.command = ["/usr/bin/sha256sum", "--", path]
     hashProc.running = true
     root.startInspect()
     root.takeFocus()
@@ -504,7 +504,7 @@ Item {
     root.removeLauncherOnly = keepFile === true
     root.status = keepFile ? "Removing launcher…" : "Removing…"
     if (removeProc.running) removeProc.running = false
-    var command = ["env", "OMARCHY_REMOVE_NOTIFY=false", removeBin]
+    var command = ["/usr/bin/env", "OMARCHY_REMOVE_NOTIFY=false", removeBin]
     if (keepFile) command.push("--keep-file")
     command.push(String(app.name || ""))
     removeProc.command = command
