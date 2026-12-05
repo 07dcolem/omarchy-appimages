@@ -34,7 +34,63 @@ if [[ $VERB != "add" && $VERB != "remove" ]]; then
 fi
 
 has_block() {
-  [[ -f $MENU_FILE ]] && grep -qF "$MARKER_BEGIN" "$MENU_FILE"
+  [[ -f $MENU_FILE && ! -L $MENU_FILE ]] && grep -qF "$MARKER_BEGIN" "$MENU_FILE"
+}
+
+# Publish $2 onto $1. A new name is a no-clobber link. An existing regular
+# file keeps its mode and is replaced only after a fresh lstat. A symlink is
+# not followed.
+publish_menu_file() {
+  local dest=$1 src=$2 dir tmp mode
+  dir=$(dirname -- "$dest")
+  if [[ -L $dir ]]; then
+    echo "Refusing a symlink at $dir." >&2
+    exit 1
+  fi
+  mkdir -p -- "$dir"
+  if [[ -L $dir || ! -d $dir ]]; then
+    echo "Refusing to edit $dest." >&2
+    exit 1
+  fi
+  if [[ -L $dest ]]; then
+    echo "Refusing a symlink at $dest." >&2
+    exit 1
+  fi
+  if [[ -e $dest && ! -f $dest ]]; then
+    echo "Refusing to edit $dest." >&2
+    exit 1
+  fi
+  tmp=$(mktemp -p "$dir" ".appimage-menu.XXXXXXXXXX")
+  if ! cat -- "$src" >"$tmp"; then
+    rm -f -- "$tmp"
+    exit 1
+  fi
+  if [[ -f $dest && ! -L $dest ]]; then
+    mode=$(stat -c '%a' -- "$dest" 2>/dev/null || printf '644')
+    chmod -- "$mode" "$tmp" || {
+      rm -f -- "$tmp"
+      exit 1
+    }
+    if [[ -L $dest || ! -f $dest ]]; then
+      rm -f -- "$tmp"
+      echo "Refusing a symlink at $dest." >&2
+      exit 1
+    fi
+    mv -T -- "$tmp" "$dest"
+    return 0
+  fi
+  chmod 0644 -- "$tmp"
+  if [[ -e $dest || -L $dest ]]; then
+    rm -f -- "$tmp"
+    echo "Could not publish $dest because that name appeared." >&2
+    exit 1
+  fi
+  if ! ln -T -- "$tmp" "$dest"; then
+    rm -f -- "$tmp"
+    echo "Could not publish $dest because that name appeared." >&2
+    exit 1
+  fi
+  rm -f -- "$tmp"
 }
 
 if [[ $VERB == "add" ]]; then
@@ -48,17 +104,24 @@ if [[ $VERB == "add" ]]; then
     exit 0
   fi
 
-  if [[ ! -f $MENU_FILE ]]; then
-    mkdir -p "$(dirname "$MENU_FILE")"
+  if [[ ! -e $MENU_FILE && ! -L $MENU_FILE ]]; then
+    body=$(mktemp)
+    trap 'rm -f "$body"' EXIT
     {
       echo "{"
       echo "$MARKER_BEGIN"
       cat "$ROWS_FILE"
       echo "$MARKER_END"
       echo "}"
-    } >"$MENU_FILE"
+    } >"$body"
+    publish_menu_file "$MENU_FILE" "$body"
+    rm -f -- "$body"
     echo "Created $MENU_FILE with the AppImage menu rows"
     exit 0
+  fi
+  if [[ -L $MENU_FILE || ! -f $MENU_FILE ]]; then
+    echo "Refusing a symlink at $MENU_FILE." >&2
+    exit 1
   fi
 
   # Refuse rather than guess: a file with no opening brace is not something this
@@ -80,7 +143,7 @@ if [[ $VERB == "add" ]]; then
       done = 1
     }
   ' "$MENU_FILE" >"$TMP"
-  cat "$TMP" >"$MENU_FILE"
+  publish_menu_file "$MENU_FILE" "$TMP"
   echo "Added the AppImage menu rows to $MENU_FILE"
   exit 0
 fi
@@ -97,5 +160,5 @@ awk -v begin="$MARKER_BEGIN" -v end="$MARKER_END" '
   index($0, end) == 1 && skipping { skipping = 0; next }
   !skipping { print }
 ' "$MENU_FILE" >"$TMP"
-cat "$TMP" >"$MENU_FILE"
+publish_menu_file "$MENU_FILE" "$TMP"
 echo "Removed the AppImage menu rows from $MENU_FILE"

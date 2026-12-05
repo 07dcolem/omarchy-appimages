@@ -114,8 +114,100 @@ payload_in_use() {
     [[ -n $ignore && $file == "$ignore" ]] && continue
     grep -q '^Exec=.*omarchy-launch-appimage' "$file" || continue
     [[ $(desktop_payload_path "$file") == "$wanted" ]] && return 0
-  done < <(find "$DESKTOP_DIR" -name '*.desktop' -print0 2>/dev/null)
+  done < <(find -P "$DESKTOP_DIR" -name '*.desktop' -type f -print0 2>/dev/null)
   return 1
+}
+
+# True when the unescaped Exec or TryExec names this payload as its own word.
+# Quotes are turned into spaces first. The payload is a literal, not a pattern.
+# Duplicated in omarchy-appimage-remove; the two copies must stay in step.
+exec_mentions_payload() {
+  local exec=$1 payload=$2 wrapped candidate
+  [[ -n $payload ]] || return 1
+  [[ $payload != *$'\n'* && $payload != *$'\r'* ]] || return 1
+  wrapped=" $exec "
+  wrapped=${wrapped//\"/ }
+  wrapped=${wrapped//\'/ }
+  candidate=${wrapped%%" $payload "*}
+  [[ $candidate != "$wrapped" ]]
+}
+
+# A regular non-symlink launcher this plugin wrote: Exec names
+# omarchy-launch-appimage and the file has an X-AppImage-Payload key.
+# The read is size-capped. Duplicated in omarchy-appimage-remove.
+launcher_is_ours() {
+  local file=$1 size exec_line
+  [[ -f $file && ! -L $file ]] || return 1
+  size=$(stat -c '%s' -- "$file" 2>/dev/null || printf '999999999')
+  if [[ ! $size =~ ^[0-9]+$ ]] || ((size > 65536)); then
+    return 1
+  fi
+  exec_line=$(sed -n 's/^Exec=//p' "$file" | head -1)
+  [[ $exec_line == *omarchy-launch-appimage* ]] || return 1
+  grep -q '^X-AppImage-Payload=' -- "$file"
+}
+
+# True when some other desktop file names this payload. Fifos and symlinks are
+# skipped. A scan that cannot finish keeps the payload.
+other_launcher_uses_payload() {
+  local payload=$1 ignore=${2-} file count=0 size exec_line try_line stored
+  [[ -n $payload ]] || return 1
+  [[ -d $DESKTOP_DIR && ! -L $DESKTOP_DIR ]] || return 0
+  while IFS= read -r -d '' file; do
+    count=$((count + 1))
+    ((count <= 400)) || return 0
+    [[ -f $file && ! -L $file ]] || continue
+    [[ -n $ignore && $file == "$ignore" ]] && continue
+    size=$(stat -c '%s' -- "$file" 2>/dev/null || printf '999999999')
+    if [[ ! $size =~ ^[0-9]+$ ]] || ((size > 65536)); then
+      continue
+    fi
+    stored=$(desktop_payload_path "$file")
+    [[ -n $stored && $stored == "$payload" ]] && return 0
+    exec_line=$(sed -n 's/^Exec=//p' "$file" | head -1)
+    try_line=$(sed -n 's/^TryExec=//p' "$file" | head -1)
+    exec_mentions_payload "$exec_line" "$payload" && return 0
+    exec_mentions_payload "$try_line" "$payload" && return 0
+  done < <(find -P "$DESKTOP_DIR" -name '*.desktop' -type f -print0 2>/dev/null || true)
+  return 1
+}
+
+# Empty when $1 may be deleted. Otherwise a short reason: the path is not a
+# regular file directly in Applications, or another launcher still names it.
+# Duplicated in omarchy-appimage-remove; the two copies must stay in step.
+payload_kept_reason() {
+  local path=$1 ignore=${2-} root real dir
+  if [[ -L $path || ! -f $path ]]; then
+    printf '%s\n' "it is outside Applications"
+    return 0
+  fi
+  case $path in
+  *"/.." | *"/../"* | "..")
+    printf '%s\n' "it is outside Applications"
+    return 0
+    ;;
+  esac
+  root=$(readlink -f -- "$APPIMAGE_DIR" 2>/dev/null || true)
+  real=$(readlink -f -- "$path" 2>/dev/null || true)
+  if [[ -z $root || ! -d $root || -L $root || -z $real || ! -f $real || -L $real ]]; then
+    printf '%s\n' "it is outside Applications"
+    return 0
+  fi
+  dir=$(dirname -- "$real")
+  if [[ $dir != "$root" ]]; then
+    printf '%s\n' "it is outside Applications"
+    return 0
+  fi
+  if other_launcher_uses_payload "$path" "$ignore"; then
+    printf '%s\n' "another launcher still uses it"
+    return 0
+  fi
+  return 1
+}
+
+refuse_not_our_launcher() {
+  echo "$DESKTOP_FILE is not an AppImage launcher from this plugin; refusing to replace it" >&2
+  exit 1
 }
 
 # True when TARGET is the file this app's launcher already names. A different
@@ -452,11 +544,40 @@ read_desktop_without_exec() {
   fi
 }
 
+# Only regular files in $ICON_BASE/<size>/apps/. A symlink is not removed and
+# is not followed. An empty or odd name would turn the -name pattern into a
+# sweep of dotfiles, so that name removes nothing.
 remove_icons_for() {
   local icon_name="$1" icon
+  [[ $icon_name =~ ^[a-z0-9][a-z0-9-]*$ ]] || return 0
+  [[ -d $ICON_BASE && ! -L $ICON_BASE ]] || return 0
   while IFS= read -r -d '' icon; do
-    rm -f "$icon"
-  done < <(find "$ICON_BASE" -mindepth 2 -maxdepth 3 -type f -name "$icon_name.*" -print0 2>/dev/null)
+    [[ -f $icon && ! -L $icon ]] || continue
+    rm -f -- "$icon"
+  done < <(find -P "$ICON_BASE" -mindepth 3 -maxdepth 3 -path '*/apps/*' -type f -name "$icon_name.*" -print0 2>/dev/null || true)
+}
+
+# True when this hicolor size directory is a real apps dir under ICON_BASE.
+icon_dir_confined() {
+  local dir=$1 parent base real rest
+  parent=$(dirname -- "$dir")
+  [[ -d $ICON_BASE && ! -L $ICON_BASE ]] || return 1
+  [[ -d $dir && ! -L $dir ]] || return 1
+  [[ -d $parent && ! -L $parent ]] || return 1
+  base=$(readlink -f -- "$ICON_BASE" 2>/dev/null || true)
+  real=$(readlink -f -- "$dir" 2>/dev/null || true)
+  [[ -n $base && -n $real && $real == "$base/"* ]] || return 1
+  rest=${real#"$base"/}
+  [[ $rest == */apps && $rest != */*/* ]]
+}
+
+# True when any file or symlink of this icon name is already in an apps dir.
+icon_name_taken() {
+  local name=$1 found
+  [[ $name =~ ^[a-z0-9][a-z0-9-]*$ ]] || return 1
+  [[ -d $ICON_BASE && ! -L $ICON_BASE ]] || return 1
+  found=$(find -P "$ICON_BASE" -mindepth 3 -maxdepth 3 -path '*/apps/*' \( -type f -o -type l \) -name "$name.*" -print -quit 2>/dev/null || true)
+  [[ -n $found ]]
 }
 
 require_appimage() {
@@ -889,6 +1010,7 @@ STAGE_DIR=""
 WORKDIR=""
 INSPECT_COPY=""
 DESKTOP_READ=""
+LAUNCHER_TMP=""
 METADATA_WARNING=""
 # The supervised --appimage-extract, when one is running. Cancel and timeout
 # kill this process group, not only the installer Quickshell started.
@@ -908,6 +1030,9 @@ fi
 
 cleanup() {
   # STAGING is a download or a copy we made. It is never the user's original.
+  # LAUNCHER_TMP is the unpublished launcher name and nothing else.
+  [[ -n $LAUNCHER_TMP ]] && rm -f -- "$LAUNCHER_TMP"
+  LAUNCHER_TMP=""
   [[ -n $STAGING && -e $STAGING ]] && rm -f -- "$STAGING"
   if [[ -n $STAGE_DIR && $STAGE_DIR == "$APPIMAGE_DIR"/.download.* && -d $STAGE_DIR ]]; then
     rm -rf "$STAGE_DIR"
@@ -1147,13 +1272,23 @@ else
   if [[ $DOWNLOADED == true ]]; then
     confirm_url_exec "$(stat -c '%s' "$SOURCE_FILE")" "$ACTUAL_SHA"
     # Browsers save downloads without the executable bit, and extraction needs it.
-    chmod +x "$SOURCE_FILE"
+    # chmod follows a symlink, so a link here is refused rather than followed.
+    if [[ -L $SOURCE_FILE || ! -f $SOURCE_FILE ]]; then
+      echo "Refusing to change the mode of $SOURCE_FILE." >&2
+      exit 1
+    fi
+    chmod +x -- "$SOURCE_FILE"
   elif [[ $SOURCE_FILE -ef $TARGET ]]; then
     # The file already is the payload. A failure here must not delete it.
     if [[ $SHA_FROM_CLI == true ]]; then
       verify_sha256_file "$SOURCE_FILE"
     fi
-    chmod +x "$SOURCE_FILE"
+    # Do not chmod through a symlink. A regular payload path is chmod'd directly.
+    if [[ -f $TARGET && ! -L $TARGET ]]; then
+      chmod +x -- "$TARGET"
+    elif [[ -f $SOURCE_FILE && ! -L $SOURCE_FILE ]]; then
+      chmod +x -- "$SOURCE_FILE"
+    fi
   else
     # The panel's confirmed digest, when it passed one. Checked on the original
     # before we copy, then again on the copy inside stage_local_copy, so a swap
@@ -1162,7 +1297,11 @@ else
       verify_sha256_file "$SOURCE_FILE"
     fi
     stage_local_copy
-    chmod +x "$STAGING"
+    if [[ -L $STAGING || ! -f $STAGING ]]; then
+      echo "Refusing to change the mode of $STAGING." >&2
+      exit 1
+    fi
+    chmod +x -- "$STAGING"
     EXTRACT_FILE=$STAGING
   fi
 
@@ -1233,15 +1372,16 @@ PAYLOAD_CONFLICT=false
 SAME_FILE=false
 BYTE_MATCH=false
 
-if [[ -e $DESKTOP_FILE ]]; then
-  EXISTING=true
-  OLD_PAYLOAD=$(desktop_payload_path "$DESKTOP_FILE")
-  OLD_VERSION=$(sed -n 's/^X-AppImage-Version=//p' "$DESKTOP_FILE" | head -1)
-fi
-
+# --inspect is read-only. It must not create the lock file or take the lock.
+# Its launcher read stays the historical -e test so the JSON does not change.
 # Filename tokens are a preview label only. They are not written as
 # X-AppImage-Version, and the desktop Version= key is not an app version.
 if [[ $INSPECT == true ]]; then
+  if [[ -e $DESKTOP_FILE ]]; then
+    EXISTING=true
+    OLD_PAYLOAD=$(desktop_payload_path "$DESKTOP_FILE")
+    OLD_VERSION=$(sed -n 's/^X-AppImage-Version=//p' "$DESKTOP_FILE" | head -1)
+  fi
   guessed=""
   if [[ -n $NEW_VERSION ]]; then
     VERSION_SOURCE=desktop
@@ -1261,18 +1401,34 @@ if [[ $INSPECT == true ]]; then
       OLD_VERSION_SOURCE=filename
     fi
   fi
-fi
-
-# --inspect is read-only. It must not create the lock file or take the lock.
-# A real install locks after extract, then decides again: the extract is long
-# enough for another install to publish, and a check from before that is stale.
-if [[ $INSPECT == true ]]; then
   note_payload_destination
   print_inspect
   exit 0
 fi
 
+# A real install locks before it trusts the launcher. Extract is slow enough
+# for another install to publish, and a check from before the lock is stale.
 acquire_install_lock
+
+if [[ ! -d $DESKTOP_DIR || -L $DESKTOP_DIR ]]; then
+  echo "Refusing to publish a launcher in $DESKTOP_DIR." >&2
+  exit 1
+fi
+
+# A dangling symlink is an occupant. -e is false for one, so test -L as well.
+if [[ -L $DESKTOP_FILE || -e $DESKTOP_FILE ]]; then
+  EXISTING=true
+fi
+if [[ -L $DESKTOP_FILE ]]; then
+  refuse_not_our_launcher
+elif [[ -e $DESKTOP_FILE ]]; then
+  if ! launcher_is_ours "$DESKTOP_FILE"; then
+    refuse_not_our_launcher
+  fi
+  OLD_PAYLOAD=$(desktop_payload_path "$DESKTOP_FILE")
+  OLD_VERSION=$(sed -n 's/^X-AppImage-Version=//p' "$DESKTOP_FILE" | head -1)
+fi
+
 note_payload_destination
 
 if [[ $PAYLOAD_CONFLICT == true ]]; then
@@ -1319,29 +1475,21 @@ APP_COMMENT=$(desktop_value Comment)
 
 publish_payload
 
-chmod +x "$TARGET"
-
-if [[ $REPLACE == true ]]; then
-  # Never unlink the file we just published, or the user's original if it is
-  # still the only copy (publish was not verified, or the unlink above failed).
-  if [[ -n $OLD_PAYLOAD && $OLD_PAYLOAD != "$TARGET" && -e $OLD_PAYLOAD ]]; then
-    if [[ $OLD_PAYLOAD -ef $TARGET ]]; then
-      :
-    elif [[ -e $SOURCE_FILE && $OLD_PAYLOAD -ef $SOURCE_FILE ]]; then
-      :
-    else
-      rm -f -- "$OLD_PAYLOAD"
-      echo "Removed the previous payload $OLD_PAYLOAD"
-    fi
-  fi
-  # Sweep the old icon before writing the new one: a different resolution lands
-  # in a different hicolor directory and would otherwise linger.
-  remove_icons_for "$(safe_icon_name "$APP_NAME")"
+# chmod follows a symlink. The published payload is a regular file.
+if [[ -f $TARGET && ! -L $TARGET ]]; then
+  chmod +x -- "$TARGET"
 fi
 
 # --- icon ---
+#
+# Sweep only when replacing our own launcher. A fresh install must not replace
+# an icon that already uses this name.
 
 ICON_VALUE=$(safe_icon_name "$APP_NAME")
+if [[ $REPLACE == true ]]; then
+  remove_icons_for "$ICON_VALUE"
+fi
+
 ICON_SRC=""
 
 if [[ -d $WORKDIR/squashfs-root ]]; then
@@ -1354,19 +1502,26 @@ if [[ -d $WORKDIR/squashfs-root ]]; then
     # A bundle symlink can point outside the extract. Copy only a regular
     # file whose canonical path stays under squashfs-root.
     icon_real=$(readlink -f -- "$WORKDIR/squashfs-root/.DirIcon" 2>/dev/null || true)
-    if [[ $icon_real == "$WORKDIR/squashfs-root/"* && -f $icon_real ]]; then
+    if [[ $icon_real == "$WORKDIR/squashfs-root/"* && -f $icon_real && ! -L $icon_real ]]; then
       ICON_SRC=$icon_real
     fi
   fi
 fi
 
 ICON_INSTALLED=false
-if [[ -n $ICON_SRC && -f $ICON_SRC ]]; then
+if [[ -n $ICON_SRC && -f $ICON_SRC && ! -L $ICON_SRC ]]; then
   EXT=$(icon_extension "$ICON_SRC")
   ICON_DIR=$(icon_install_dir "$ICON_SRC" "$EXT")
+  icon_parent=$(dirname -- "$ICON_DIR")
   # The payload is already published, so a failure here must not abort under
-  # set -e and strand it with no launcher.
-  if mkdir -p "$ICON_DIR" 2>/dev/null && cp "$ICON_SRC" "$ICON_DIR/$ICON_VALUE.$EXT" 2>/dev/null; then
+  # set -e and strand it with no launcher. mkdir is not allowed to follow a
+  # symlink at the size directory or the apps directory.
+  if [[ -L $ICON_BASE || -L $icon_parent || -L $ICON_DIR ]]; then
+    echo "Could not install the bundle's icon; falling back to a generic one." >&2
+  elif [[ $REPLACE != true ]] && icon_name_taken "$ICON_VALUE"; then
+    echo "Kept the existing icon named $ICON_VALUE; using a generic one."
+  elif mkdir -p -- "$ICON_DIR" 2>/dev/null && icon_dir_confined "$ICON_DIR" \
+    && cp --remove-destination -- "$ICON_SRC" "$ICON_DIR/$ICON_VALUE.$EXT" 2>/dev/null; then
     ICON_INSTALLED=true
     gtk-update-icon-cache "$ICON_BASE" &>/dev/null || true
   else
@@ -1380,6 +1535,25 @@ if [[ $ICON_INSTALLED == false ]]; then
 fi
 
 # --- launcher ---
+#
+# Re-check under the lock immediately before publish. A new name is a
+# no-clobber link. mv -T is only an authorized replace of our own launcher.
+# The temp name does not end in .desktop, so menus never see a partial file.
+
+if [[ -L $DESKTOP_FILE ]]; then
+  refuse_not_our_launcher
+elif [[ -e $DESKTOP_FILE ]]; then
+  if ! launcher_is_ours "$DESKTOP_FILE"; then
+    refuse_not_our_launcher
+  fi
+  if [[ $REPLACE != true ]]; then
+    echo "A launcher named \"$APP_NAME\" already exists." >&2
+    echo "Re-run with --replace to upgrade it in place," >&2
+    echo "remove it first with: omarchy-appimage-remove \"$APP_NAME\"," >&2
+    echo "or install under a different name: omarchy-appimage-install <source> <name>" >&2
+    exit 1
+  fi
+fi
 
 EXEC_COMMAND="$(desktop_exec_arg "$LAUNCH_BIN") $(desktop_exec_arg "$TARGET") %U"
 
@@ -1388,7 +1562,13 @@ comment_field=$(desktop_string_escape "$APP_COMMENT")
 exec_field=$(desktop_string_escape "$EXEC_COMMAND")
 icon_field=$(desktop_string_escape "$ICON_VALUE")
 
-cat >"$DESKTOP_FILE" <<DESKTOP
+old_umask=$(umask)
+umask 077
+LAUNCHER_TMP=$(mktemp -p "$DESKTOP_DIR" ".appimage-launcher.XXXXXXXXXX")
+umask "$old_umask"
+
+{
+  cat <<DESKTOP
 [Desktop Entry]
 Version=1.0
 Name=$name_field
@@ -1400,28 +1580,77 @@ Icon=$icon_field
 StartupNotify=true
 DESKTOP
 
-if [[ -n $CATEGORIES ]]; then
-  printf 'Categories=%s\n' "$(desktop_string_escape "$CATEGORIES")" >>"$DESKTOP_FILE"
-fi
-if [[ -n $WM_CLASS ]]; then
-  printf 'StartupWMClass=%s\n' "$(desktop_string_escape "$WM_CLASS")" >>"$DESKTOP_FILE"
-fi
-# Carried through so the app keeps its URL scheme handlers -- Ledger Live
-# registers x-scheme-handler/ledgerlive, which is lost if this is dropped.
-if [[ -n $MIME_TYPES ]]; then
-  printf 'MimeType=%s\n' "$(desktop_string_escape "$MIME_TYPES")" >>"$DESKTOP_FILE"
-fi
-# The payload path, for removal and collision checks. Exec carries it too, but
-# only this key is ever read back.
-printf 'X-AppImage-Payload=%s\n' "$(desktop_string_escape "$TARGET")" >>"$DESKTOP_FILE"
+  if [[ -n $CATEGORIES ]]; then
+    printf 'Categories=%s\n' "$(desktop_string_escape "$CATEGORIES")"
+  fi
+  if [[ -n $WM_CLASS ]]; then
+    printf 'StartupWMClass=%s\n' "$(desktop_string_escape "$WM_CLASS")"
+  fi
+  # Carried through so the app keeps its URL scheme handlers -- Ledger Live
+  # registers x-scheme-handler/ledgerlive, which is lost if this is dropped.
+  if [[ -n $MIME_TYPES ]]; then
+    printf 'MimeType=%s\n' "$(desktop_string_escape "$MIME_TYPES")"
+  fi
+  # The payload path, for removal and collision checks. Exec carries it too, but
+  # only this key is ever read back.
+  printf 'X-AppImage-Payload=%s\n' "$(desktop_string_escape "$TARGET")"
 
-# Recorded so a later install can say what it is replacing.
-BUNDLE_VERSION=$(desktop_value X-AppImage-Version)
-if [[ -n $BUNDLE_VERSION ]]; then
-  printf 'X-AppImage-Version=%s\n' "$(desktop_string_escape "$BUNDLE_VERSION")" >>"$DESKTOP_FILE"
+  # Recorded so a later install can say what it is replacing.
+  BUNDLE_VERSION=$(desktop_value X-AppImage-Version)
+  if [[ -n $BUNDLE_VERSION ]]; then
+    printf 'X-AppImage-Version=%s\n' "$(desktop_string_escape "$BUNDLE_VERSION")"
+  fi
+} >"$LAUNCHER_TMP"
+
+chmod 0644 -- "$LAUNCHER_TMP"
+
+if [[ ! -e $DESKTOP_FILE && ! -L $DESKTOP_FILE ]]; then
+  if ln -T -- "$LAUNCHER_TMP" "$DESKTOP_FILE"; then
+    rm -f -- "$LAUNCHER_TMP"
+    LAUNCHER_TMP=""
+  else
+    echo "Could not publish the launcher $DESKTOP_FILE because that name appeared. Nothing was written there." >&2
+    exit 1
+  fi
+elif [[ -L $DESKTOP_FILE || ! -f $DESKTOP_FILE ]] || ! launcher_is_ours "$DESKTOP_FILE"; then
+  refuse_not_our_launcher
+elif [[ $REPLACE != true ]]; then
+  echo "A launcher named \"$APP_NAME\" already exists." >&2
+  echo "Re-run with --replace to upgrade it in place," >&2
+  echo "remove it first with: omarchy-appimage-remove \"$APP_NAME\"," >&2
+  echo "or install under a different name: omarchy-appimage-install <source> <name>" >&2
+  exit 1
+else
+  # Once more, immediately before the replacing rename.
+  if [[ -L $DESKTOP_FILE || ! -f $DESKTOP_FILE ]] || ! launcher_is_ours "$DESKTOP_FILE"; then
+    refuse_not_our_launcher
+  fi
+  mv -T -- "$LAUNCHER_TMP" "$DESKTOP_FILE"
+  LAUNCHER_TMP=""
 fi
 
-chmod +x "$DESKTOP_FILE"
+# The new launcher is in place. The previous payload goes only when it is a
+# regular file directly in Applications and no other launcher still names it.
+if [[ $REPLACE == true && -n $OLD_PAYLOAD && $OLD_PAYLOAD != "$TARGET" ]] \
+  && { [[ -e $OLD_PAYLOAD ]] || [[ -L $OLD_PAYLOAD ]]; }; then
+  if [[ -e $TARGET && $OLD_PAYLOAD -ef $TARGET ]]; then
+    :
+  elif [[ -e $SOURCE_FILE && $OLD_PAYLOAD -ef $SOURCE_FILE ]]; then
+    :
+  elif kept=$(payload_kept_reason "$OLD_PAYLOAD" "$DESKTOP_FILE"); then
+    if [[ $OLD_PAYLOAD == *$'\n'* || $OLD_PAYLOAD == *$'\r'* ]]; then
+      echo "Kept the previous payload: $kept"
+    else
+      echo "Kept the previous payload $OLD_PAYLOAD: $kept"
+    fi
+  elif [[ -f $OLD_PAYLOAD && ! -L $OLD_PAYLOAD ]]; then
+    rm -f -- "$OLD_PAYLOAD"
+    echo "Removed the previous payload $OLD_PAYLOAD"
+  else
+    echo "Kept the previous payload: it is outside Applications"
+  fi
+fi
+
 update-desktop-database "$DESKTOP_DIR" &>/dev/null || true
 
 echo -e "You can now find $APP_NAME using the app launcher (SUPER + SPACE)\n"

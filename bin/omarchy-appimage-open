@@ -104,6 +104,10 @@ ensure_state_dir() {
     mkdir -m 700 -- "$dir"
   fi
   [[ -d $dir && ! -L $dir ]] || die "could not prepare $dir"
+  # chmod follows a symlink. Re-check immediately before it.
+  if [[ -L $dir || ! -d $dir ]]; then
+    die "refusing a symlink at $dir"
+  fi
   chmod 700 -- "$dir"
 }
 
@@ -126,14 +130,38 @@ atomic_install() {
   local dest=$1 mode=$2 body=$3
   local dir tmp
   dir=$(dirname -- "$dest")
+  if [[ -L $dir ]]; then
+    die "refusing a symlink at $dir"
+  fi
   mkdir -p -- "$dir"
-  [[ -d $dir ]] || die "could not prepare $dir"
+  [[ -d $dir && ! -L $dir ]] || die "could not prepare $dir"
   [[ -L $dest ]] && die "refusing a symlink at $dest"
+  if [[ -e $dest && ! -f $dest ]]; then
+    die "refusing $dest"
+  fi
   umask 077
   tmp=$(mktemp -p "$dir" ".$(basename -- "$dest").XXXXXXXXXX")
   chmod "$mode" "$tmp"
   printf '%s\n' "$body" >"$tmp"
-  mv -f -T -- "$tmp" "$dest"
+  # A new name is a no-clobber link. mv -T replaces only a regular file, and
+  # only after a fresh lstat, so a symlink is not followed.
+  if [[ -L $dest ]]; then
+    rm -f -- "$tmp"
+    die "refusing a symlink at $dest"
+  fi
+  if [[ ! -e $dest ]]; then
+    if ! ln -T -- "$tmp" "$dest"; then
+      rm -f -- "$tmp"
+      die "could not publish $dest"
+    fi
+    rm -f -- "$tmp"
+    return 0
+  fi
+  if [[ -L $dest || ! -f $dest ]]; then
+    rm -f -- "$tmp"
+    die "refusing $dest"
+  fi
+  mv -T -- "$tmp" "$dest"
 }
 
 desktop_exec_arg() {
@@ -310,6 +338,9 @@ clear_state() {
   local file
   file=$(state_file)
   [[ -L $file ]] && die "refusing a symlink at $file"
+  if [[ -L $file ]]; then
+    die "refusing a symlink at $file"
+  fi
   rm -f -- "$file"
 }
 
@@ -355,6 +386,8 @@ remove_mime_package_if_ours() {
   [[ -f $package && ! -L $package ]] || return 0
   current=$(sha256sum -- "$package" | awk 'NR == 1 { print $1 }')
   [[ -n $sha && $current == "$sha" ]] || return 0
+  # Re-check immediately before the delete. A symlink that appeared is not ours.
+  [[ -f $package && ! -L $package ]] || return 0
   rm -f -- "$package"
   refresh_mime_database
 }
@@ -398,6 +431,8 @@ remove_handler() {
   file=$(desktop_file)
   [[ -e $file ]] || return 0
   [[ -L $file ]] && die "refusing a symlink at $file"
+  handler_is_ours "$file" || return 0
+  [[ -f $file && ! -L $file ]] || return 0
   handler_is_ours "$file" || return 0
   rm -f -- "$file"
 }

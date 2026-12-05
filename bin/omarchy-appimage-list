@@ -102,7 +102,7 @@ if [[ -d $DESKTOP_DIR ]]; then
       --arg desktop "$file" \
       --arg icon "$icon" \
       '{name:$name,comment:$comment,payload:$payload,desktop:$desktop,icon:$icon}' >>"$rows"
-  done < <(find "$DESKTOP_DIR" -name '*.desktop' -print0 2>/dev/null)
+  done < <(find -P "$DESKTOP_DIR" -name '*.desktop' -type f -print0 2>/dev/null)
 fi
 
 # Direct children only. Do not open the file: a fifo must not block this scan.

@@ -9,6 +9,7 @@ set -e
 
 ICON_BASE="$HOME/.local/share/icons/hicolor"
 DESKTOP_DIR="$HOME/.local/share/applications"
+APPIMAGE_DIR="$HOME/Applications"
 
 desktop_payload_path() {
   # The payload path is stored in its own X-AppImage-Payload key rather than
@@ -37,11 +38,106 @@ exec_mentions_payload() {
   [[ $candidate != "$wrapped" ]]
 }
 
+# Delete check. A regular non-symlink launcher whose Exec names
+# omarchy-launch-appimage. The read is size-capped. The payload key is not
+# required: a legacy launcher has none, so removal still deletes the launcher
+# and its icons, and deletes no payload because none is recorded.
+# install's launcher_is_ours also requires X-AppImage-Payload. That copy, and
+# rewrite_launcher below, stay matched. This delete check does not.
+launcher_exec_is_ours() {
+  local file=$1 size exec_line
+  [[ -f $file && ! -L $file ]] || return 1
+  size=$(stat -c '%s' -- "$file" 2>/dev/null || printf '999999999')
+  if [[ ! $size =~ ^[0-9]+$ ]] || ((size > 65536)); then
+    return 1
+  fi
+  exec_line=$(sed -n 's/^Exec=//p' "$file" | head -1)
+  [[ $exec_line == *omarchy-launch-appimage* ]]
+}
+
+# Replace and rewrite check. A regular non-symlink launcher this plugin wrote:
+# Exec names omarchy-launch-appimage and the file has an X-AppImage-Payload key.
+# The read is size-capped. Same check as omarchy-appimage-install's
+# launcher_is_ours. Removal uses launcher_exec_is_ours, which needs only the
+# Exec marker.
+launcher_is_ours() {
+  local file=$1 size exec_line
+  [[ -f $file && ! -L $file ]] || return 1
+  size=$(stat -c '%s' -- "$file" 2>/dev/null || printf '999999999')
+  if [[ ! $size =~ ^[0-9]+$ ]] || ((size > 65536)); then
+    return 1
+  fi
+  exec_line=$(sed -n 's/^Exec=//p' "$file" | head -1)
+  [[ $exec_line == *omarchy-launch-appimage* ]] || return 1
+  grep -q '^X-AppImage-Payload=' -- "$file"
+}
+
+# True when some other desktop file names this payload. Fifos and symlinks are
+# skipped. A scan that cannot finish keeps the payload.
+# Duplicated in omarchy-appimage-install; keep in step.
+other_launcher_uses_payload() {
+  local payload=$1 ignore=${2-} file count=0 size exec_line try_line stored
+  [[ -n $payload ]] || return 1
+  [[ -d $DESKTOP_DIR && ! -L $DESKTOP_DIR ]] || return 0
+  while IFS= read -r -d '' file; do
+    count=$((count + 1))
+    ((count <= 400)) || return 0
+    [[ -f $file && ! -L $file ]] || continue
+    [[ -n $ignore && $file == "$ignore" ]] && continue
+    size=$(stat -c '%s' -- "$file" 2>/dev/null || printf '999999999')
+    if [[ ! $size =~ ^[0-9]+$ ]] || ((size > 65536)); then
+      continue
+    fi
+    stored=$(desktop_payload_path "$file")
+    [[ -n $stored && $stored == "$payload" ]] && return 0
+    exec_line=$(sed -n 's/^Exec=//p' "$file" | head -1)
+    try_line=$(sed -n 's/^TryExec=//p' "$file" | head -1)
+    exec_mentions_payload "$exec_line" "$payload" && return 0
+    exec_mentions_payload "$try_line" "$payload" && return 0
+  done < <(find -P "$DESKTOP_DIR" -name '*.desktop' -type f -print0 2>/dev/null || true)
+  return 1
+}
+
+# Empty when $1 may be deleted. Otherwise a short reason: the path is not a
+# regular file directly in Applications, or another launcher still names it.
+# Duplicated in omarchy-appimage-install; the two copies must stay in step.
+payload_kept_reason() {
+  local path=$1 ignore=${2-} root real dir
+  if [[ -L $path || ! -f $path ]]; then
+    printf '%s\n' "it is outside Applications"
+    return 0
+  fi
+  case $path in
+  *"/.." | *"/../"* | "..")
+    printf '%s\n' "it is outside Applications"
+    return 0
+    ;;
+  esac
+  root=$(readlink -f -- "$APPIMAGE_DIR" 2>/dev/null || true)
+  real=$(readlink -f -- "$path" 2>/dev/null || true)
+  if [[ -z $root || ! -d $root || -L $root || -z $real || ! -f $real || -L $real ]]; then
+    printf '%s\n' "it is outside Applications"
+    return 0
+  fi
+  dir=$(dirname -- "$real")
+  if [[ $dir != "$root" ]]; then
+    printf '%s\n' "it is outside Applications"
+    return 0
+  fi
+  if other_launcher_uses_payload "$path" "$ignore"; then
+    printf '%s\n' "another launcher still uses it"
+    return 0
+  fi
+  return 1
+}
+
 desktop_value() {
   local file=$1 key=$2 size
   [[ -f $file && ! -L $file ]] || return 0
   size=$(stat -c '%s' -- "$file" 2>/dev/null || printf '999999999')
-  [[ $size =~ ^[0-9]+$ ]] && ((size <= 65536)) || return 0
+  if [[ ! $size =~ ^[0-9]+$ ]] || ((size > 65536)); then
+    return 0
+  fi
   sed -n "s/^${key}=//p" "$file" | head -1
 }
 
@@ -116,6 +212,12 @@ rewrite_launcher() {
     rm -f -- "$tmp"
     return 1
   }
+  # The file can be replaced with a symlink while this temp is written.
+  # mv would replace that symlink. Refuse instead, and leave it in place.
+  if [[ -L $file || ! -f $file ]] || ! launcher_is_ours "$file"; then
+    rm -f -- "$tmp"
+    return 1
+  fi
   mv -f -T -- "$tmp" "$file"
 }
 
@@ -189,6 +291,143 @@ reconcile_shortcuts() {
   fi
 }
 
+refuse_install_lock() {
+  echo "Refusing to lock installs: $1" >&2
+  exit 1
+}
+
+# $2 is st_mode in hex (%f), then uid, link count, and %a mode. Refuse unless
+# this is a regular file owned by $6, with one link and mode 0600. Callers
+# must not chmod or write the file before this passes.
+# Duplicated in omarchy-appimage-install; the two copies must stay in step.
+install_lock_fields_ok() {
+  local label=$1 raw=$2 owner=$3 nlink=$4 mode=$5 uid=$6
+  if (((16#$raw & 8#170000) != 8#100000)); then
+    refuse_install_lock "$label is not a regular file."
+  fi
+  if [[ $owner != "$uid" ]]; then
+    refuse_install_lock "$label is not owned by this user."
+  fi
+  if [[ $nlink != 1 ]]; then
+    refuse_install_lock "$label has more than one hard link."
+  fi
+  if [[ $mode != 600 ]]; then
+    refuse_install_lock "$label is not mode 0600."
+  fi
+}
+
+# lstat. A symlink is not a regular file here: stat is not given -L.
+install_lock_path_ok() {
+  local path=$1 uid=$2 info raw owner nlink mode
+  info=$(/usr/bin/stat -c '%f %u %h %a' -- "$path") || exit 1
+  read -r raw owner nlink mode <<<"$info"
+  install_lock_fields_ok "$path" "$raw" "$owner" "$nlink" "$mode" "$uid"
+}
+
+# The parent we are about to create a lock in. A symlink is refused, not
+# followed. $2 true means the Applications fallback: it must be owned by this
+# user and not group or world writable, so another user cannot plant a name there.
+install_lock_parent_ok() {
+  local parent=$1 fallback=$2 uid=$3 owner raw
+  if [[ -L $parent ]]; then
+    refuse_install_lock "$parent is a symlink."
+  fi
+  if [[ ! -d $parent ]]; then
+    refuse_install_lock "$parent is not a directory."
+  fi
+  [[ $fallback == true ]] || return 0
+  owner=$(/usr/bin/stat -c '%u' -- "$parent") || exit 1
+  raw=$(/usr/bin/stat -c '%f' -- "$parent") || exit 1
+  if [[ $owner != "$uid" ]]; then
+    refuse_install_lock "$parent is not owned by this user."
+  fi
+  # 020 is group write, 002 is other write. Sticky and setgid are not those bits.
+  if (((16#$raw & 8#22) != 0)); then
+    refuse_install_lock "$parent is group or world writable."
+  fi
+}
+
+# Same lock as omarchy-appimage-install. Held on fd 9 until this process exits.
+# The file is never removed and never chmod'd. This copy waits at most 30
+# seconds so a removal cannot sit forever behind an install; on timeout it
+# exits without writing. No environment variable skips or weakens this.
+acquire_install_lock() {
+  local lock_path runtime parent fallback old_umask uid
+  local path_id fd_info fd_id fd_raw fd_owner fd_nlink fd_mode
+  uid=$(/usr/bin/id -u) || exit 1
+  runtime=${XDG_RUNTIME_DIR-}
+  fallback=false
+  if [[ $runtime == /* ]]; then
+    if [[ -L $runtime ]]; then
+      refuse_install_lock "$runtime is a symlink."
+    fi
+    if [[ -d $runtime ]]; then
+      parent=$runtime
+      lock_path=$runtime/omarchy-appimage-install.lock
+    else
+      fallback=true
+    fi
+  else
+    fallback=true
+  fi
+  if [[ $fallback == true ]]; then
+    parent=$APPIMAGE_DIR
+    lock_path=$APPIMAGE_DIR/.install.lock
+  fi
+  install_lock_parent_ok "$parent" "$fallback" "$uid"
+
+  [[ -L $lock_path ]] && refuse_install_lock "$lock_path is a symlink."
+
+  old_umask=$(umask)
+  umask 077
+  if [[ ! -e $lock_path && ! -L $lock_path ]]; then
+    set -o noclobber
+    : >"$lock_path" 2>/dev/null || true
+    set +o noclobber
+  fi
+  umask "$old_umask"
+
+  if [[ -L $lock_path ]]; then
+    refuse_install_lock "$lock_path is a symlink."
+  fi
+  if [[ ! -f $lock_path ]]; then
+    refuse_install_lock "$lock_path is not a regular file."
+  fi
+  install_lock_path_ok "$lock_path" "$uid"
+
+  # Numbered fd: bash marks {varname} close-on-exec, and flock(1) has to
+  # inherit this fd. After flock exits, this shell still holds it, so the
+  # lock stays until the process exits. Append does not truncate.
+  exec 9>>"$lock_path" || refuse_install_lock "could not open $lock_path."
+
+  if [[ -L $lock_path ]]; then
+    refuse_install_lock "$lock_path is a symlink."
+  fi
+  path_id=$(/usr/bin/stat -c '%d:%i' -- "$lock_path") || exit 1
+  fd_info=$(/usr/bin/stat -L -c '%d:%i %f %u %h %a' -- /proc/self/fd/9) || exit 1
+  read -r fd_id fd_raw fd_owner fd_nlink fd_mode <<<"$fd_info"
+  if [[ $path_id != "$fd_id" ]]; then
+    refuse_install_lock "$lock_path is a symlink."
+  fi
+  install_lock_fields_ok "$lock_path" "$fd_raw" "$fd_owner" "$fd_nlink" "$fd_mode" "$uid"
+  if ! /usr/bin/flock -w 30 9; then
+    echo "Another install or removal is running." >&2
+    exit 1
+  fi
+}
+
+# Only regular files in $ICON_BASE/<size>/apps/. A symlink is not removed and
+# is not followed. Duplicated in spirit from omarchy-appimage-install.
+remove_icons_for() {
+  local icon_name="$1" icon
+  [[ $icon_name =~ ^[a-z0-9][a-z0-9-]*$ ]] || return 0
+  [[ -d $ICON_BASE && ! -L $ICON_BASE ]] || return 0
+  while IFS= read -r -d '' icon; do
+    [[ -f $icon && ! -L $icon ]] || continue
+    rm -f -- "$icon"
+  done < <(find -P "$ICON_BASE" -mindepth 3 -maxdepth 3 -path '*/apps/*' -type f -name "$icon_name.*" -print0 2>/dev/null || true)
+}
+
 KEEP_FILE=false
 DROP_DUPLICATES=false
 SHOW_SHORTCUTS=false
@@ -210,6 +449,7 @@ if [[ $DROP_DUPLICATES == true || $SHOW_SHORTCUTS == true ]]; then
     echo "Could not check shortcuts." >&2
     exit 2
   fi
+  acquire_install_lock
   if [[ $DROP_DUPLICATES == true ]]; then
     reconcile_shortcuts hide
   else
@@ -221,15 +461,18 @@ fi
 # Always index the launchers, so removal deletes the file that was found rather
 # than a path rebuilt from the displayed name. Installs predating the name
 # validation could nest the launcher inside directories, and those are exactly
-# the ones a reconstructed path cannot reach.
-APPS=()
-APP_PATHS=()
-while IFS= read -r -d '' file; do
-  if grep -q '^Exec=.*omarchy-launch-appimage' "$file"; then
+# the ones a reconstructed path cannot reach. -type f skips symlinks and fifos.
+index_launchers() {
+  local file
+  APPS=()
+  APP_PATHS=()
+  [[ -d $DESKTOP_DIR && ! -L $DESKTOP_DIR ]] || return 0
+  while IFS= read -r -d '' file; do
+    launcher_exec_is_ours "$file" || continue
     APPS+=("$(basename "${file%.desktop}")")
     APP_PATHS+=("$file")
-  fi
-done < <(find "$DESKTOP_DIR" -name '*.desktop' -print0 2>/dev/null)
+  done < <(find -P "$DESKTOP_DIR" -name '*.desktop' -type f -print0 2>/dev/null || true)
+}
 
 path_for_app() {
   local wanted="$1" i
@@ -241,7 +484,11 @@ path_for_app() {
   done
 }
 
+APPS=()
+APP_PATHS=()
+
 if ((${#ARGS[@]} == 0)); then
+  index_launchers
   if ((${#APPS[@]})); then
     mapfile -t SORTED < <(printf '%s\n' "${APPS[@]}" | sort)
     APP_NAME=$(omarchy-menu-select "Select AppImage to remove" "${SORTED[@]}" -- --width 520 --maxheight 520)
@@ -258,27 +505,53 @@ if [[ -z $APP_NAME ]]; then
   exit 1
 fi
 
-DESKTOP_FILE=$(path_for_app "$APP_NAME")
-DESKTOP_FILE="${DESKTOP_FILE:-$DESKTOP_DIR/$APP_NAME.desktop}"
-
-PAYLOAD=""
-if [[ -f $DESKTOP_FILE ]]; then
-  PAYLOAD=$(desktop_payload_path "$DESKTOP_FILE")
+# A slash or .. would address some other path. Refuse before the lock and
+# before any write. The same sentence covers a name that is not our launcher.
+if [[ $APP_NAME == */* || $APP_NAME == *..* || $APP_NAME == *[$'\t\n\r']* ]]; then
+  echo "no AppImage launcher named $APP_NAME" >&2
+  exit 1
 fi
 
-icon_name=$(printf '%s\n' "$APP_NAME" | tr '[:upper:]' '[:lower:]' | sed 's/[^[:alnum:]]\+/-/g; s/^-//; s/-$//')
+acquire_install_lock
+index_launchers
+DESKTOP_FILE=$(path_for_app "$APP_NAME")
+if [[ -z $DESKTOP_FILE ]] || ! launcher_exec_is_ours "$DESKTOP_FILE"; then
+  echo "no AppImage launcher named $APP_NAME" >&2
+  exit 1
+fi
 
-rm -f "$DESKTOP_FILE"
+# Re-read immediately before the unlink. A symlink, or a file whose Exec does
+# not name omarchy-launch-appimage, is left where it is. The payload key is
+# not required.
+if [[ -L $DESKTOP_FILE || ! -f $DESKTOP_FILE ]] || ! launcher_exec_is_ours "$DESKTOP_FILE"; then
+  echo "no AppImage launcher named $APP_NAME" >&2
+  exit 1
+fi
+PAYLOAD=$(desktop_payload_path "$DESKTOP_FILE")
+rm -f -- "$DESKTOP_FILE"
+if [[ -e $DESKTOP_FILE || -L $DESKTOP_FILE ]]; then
+  echo "no AppImage launcher named $APP_NAME" >&2
+  exit 1
+fi
 
 # Install files the icon under the hicolor size matching its real resolution, so
-# sweep every size directory rather than assuming 256x256. Missing one orphans
-# the icon.
-while IFS= read -r -d '' icon; do
-  rm -f "$icon"
-done < <(find "$ICON_BASE" -mindepth 2 -maxdepth 3 -type f -name "$icon_name.*" -print0 2>/dev/null)
+# sweep every size directory rather than assuming 256x256. Only after this
+# launcher was actually removed. Missing one orphans the icon.
+icon_name=$(printf '%s\n' "$APP_NAME" | tr '[:upper:]' '[:lower:]' | sed 's/[^[:alnum:]]\+/-/g; s/^-//; s/-$//')
+remove_icons_for "$icon_name"
 
-if [[ $KEEP_FILE == false && -n $PAYLOAD && -f $PAYLOAD ]]; then
-  rm -f "$PAYLOAD"
+if [[ $KEEP_FILE == false && -n $PAYLOAD ]] && { [[ -e $PAYLOAD ]] || [[ -L $PAYLOAD ]]; }; then
+  if kept=$(payload_kept_reason "$PAYLOAD" "$DESKTOP_FILE"); then
+    if [[ $PAYLOAD == *$'\n'* || $PAYLOAD == *$'\r'* ]]; then
+      echo "Kept the previous payload: $kept"
+    else
+      echo "Kept the previous payload $PAYLOAD: $kept"
+    fi
+  elif [[ -f $PAYLOAD && ! -L $PAYLOAD ]]; then
+    rm -f -- "$PAYLOAD"
+  else
+    echo "Kept the previous payload: it is outside Applications"
+  fi
 fi
 
 if [[ ${OMARCHY_REMOVE_NOTIFY:-true} != "false" ]]; then

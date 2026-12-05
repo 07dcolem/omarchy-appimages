@@ -86,7 +86,7 @@ const named = context.layoutEntry({ layout: { right: ["07dcolem.appimages"] } },
 assert(named === "07dcolem.appimages", "string entry")
 assert(context.openWithPanelEnabled(named) === false, "string entry is off")
 const manifest = JSON.parse(fs.readFileSync(process.argv[3], "utf8"))
-assert(manifest.version === "0.1.22", "version")
+assert(manifest.version === "0.1.23", "version")
 assert(manifest.barWidget.defaults.openWithPanel === false, "default")
 assert(manifest.barWidget.defaults.dropDuplicateLaunchers === false, "duplicates default")
 const duplicate = manifest.barWidget.schema.find((item) => item.key === "dropDuplicateLaunchers")
@@ -363,4 +363,72 @@ JS
   omarchy-appimage-open --on
   [ ! -e "$HOME/.bashrc" ]
   [ ! -e "$HOME/.profile" ]
+}
+
+@test "association: --on does not write through a symlink handler" {
+  local target mode
+  target="$TESTROOT/user-handler"
+  printf 'user-handler\n' >"$target"
+  chmod 640 "$target"
+  mode=$(stat -c '%a' -- "$target")
+  ln -s "$target" "$HANDLER"
+  run omarchy-appimage-open --on
+  [ "$status" -ne 0 ]
+  [[ $output == *"refusing a symlink at $HANDLER"* ]]
+  [ -L "$HANDLER" ]
+  [ "$(readlink "$HANDLER")" = "$target" ]
+  [ "$(cat "$target")" = "user-handler" ]
+  [ "$(stat -c '%a' -- "$target")" = "$mode" ]
+}
+
+@test "association: --off does not remove a symlink handler's target" {
+  local target mode
+  omarchy-appimage-open --on
+  target="$TESTROOT/handler-target"
+  printf 'handler-sentinel\n' >"$target"
+  chmod 600 "$target"
+  mode=$(stat -c '%a' -- "$target")
+  rm -f "$HANDLER"
+  ln -s "$target" "$HANDLER"
+  run omarchy-appimage-open --off
+  [ "$status" -ne 0 ]
+  [[ $output == *"refusing a symlink at $HANDLER"* ]]
+  [ -L "$HANDLER" ]
+  [ "$(cat "$target")" = "handler-sentinel" ]
+  [ "$(stat -c '%a' -- "$target")" = "$mode" ]
+}
+
+@test "association: a symlink state directory is not chmod'd" {
+  local dir
+  dir="$XDG_STATE_HOME/07dcolem-appimages"
+  mkdir -p "$TESTROOT/state-target"
+  chmod 755 "$TESTROOT/state-target"
+  ln -s "$TESTROOT/state-target" "$dir"
+  run omarchy-appimage-open --on
+  [ "$status" -ne 0 ]
+  [[ $output == *"refusing a symlink at $dir"* ]]
+  [ -L "$dir" ]
+  [ "$(stat -c '%a' -- "$TESTROOT/state-target")" = "755" ]
+}
+
+@test "association: --off does not remove a mime package symlink's target" {
+  local target sha state_tmp
+  # The type may already be known, so --on does not always write a package.
+  # Point the saved record at a symlink whose bytes match that record.
+  omarchy-appimage-open --on
+  [ -f "$STATE" ]
+  target="$TESTROOT/mime-target"
+  printf 'mime-sentinel\n' >"$target"
+  sha=$(sha256sum -- "$target" | awk 'NR==1 { print $1 }')
+  mkdir -p -- "$(dirname -- "$MIME_PACKAGE")"
+  rm -f -- "$MIME_PACKAGE"
+  ln -s -- "$target" "$MIME_PACKAGE"
+  state_tmp="$TESTROOT/state.json"
+  jq --arg sha "$sha" '.mimeAdded = "1" | .mimeSha = $sha' "$STATE" >"$state_tmp"
+  mv -f -- "$state_tmp" "$STATE"
+  run omarchy-appimage-open --off
+  [ "$status" -eq 0 ]
+  [ -L "$MIME_PACKAGE" ]
+  [ "$(readlink "$MIME_PACKAGE")" = "$target" ]
+  [ "$(cat "$target")" = "mime-sentinel" ]
 }

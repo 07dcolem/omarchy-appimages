@@ -5,6 +5,19 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.1.23 - 2026-12-05
+
+### Fixed
+
+- Replacing or removing an AppImage keeps the previous payload unless that path is a regular file directly in Applications and no other launcher names it.
+- Publishing a launcher writes a temp file and then links or renames it into place. A symlink or a desktop file this plugin did not write is left unchanged.
+- Install reads the existing launcher only after it holds the install lock, so a launcher created while install was waiting is not overwritten without --replace.
+
+### Changed
+
+- Removal, and hiding or showing a duplicate shortcut, take the same install lock. A name that is not this plugin's launcher is left untouched, and icons and menu rows are not written through a symlink.
+- Plugin version is 0.1.23.
+
 ## 0.1.22 - 2026-12-05
 
 ### Fixed

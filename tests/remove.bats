@@ -278,3 +278,218 @@ DESK
   # The payload cannot be located without the key, so it is left behind.
   [ -e "$APPS_DIR/Foo.AppImage" ]
 }
+
+point_payload() {
+  local desktop=$1 path=$2
+  sed -i "s|^X-AppImage-Payload=.*|X-AppImage-Payload=${path}|" "$desktop"
+}
+
+assert_launcher_gone() {
+  [ "$status" -eq 0 ]
+  [ ! -e "$DESKTOP_DIR/Foo.desktop" ]
+  [ ! -L "$DESKTOP_DIR/Foo.desktop" ]
+  [ -z "$(find "$ICON_BASE" -type f -name 'foo.*')" ]
+}
+
+@test "remove: keeps a payload outside Applications and still removes the launcher" {
+  local outside
+  install_fixture Foo.AppImage "Foo"
+  outside="$TESTROOT/kept.AppImage"
+  mv "$APPS_DIR/Foo.AppImage" "$outside"
+  point_payload "$DESKTOP_DIR/Foo.desktop" "$outside"
+  run omarchy-appimage-remove "Foo"
+  assert_launcher_gone
+  [ -e "$outside" ]
+  [[ $output == *"Kept the previous payload $outside: it is outside Applications"* ]]
+}
+
+@test "remove: keeps a payload in a subdirectory of Applications" {
+  local nested
+  install_fixture Foo.AppImage "Foo"
+  nested="$APPS_DIR/nested/Foo.AppImage"
+  mkdir -p "$APPS_DIR/nested"
+  mv "$APPS_DIR/Foo.AppImage" "$nested"
+  point_payload "$DESKTOP_DIR/Foo.desktop" "$nested"
+  run omarchy-appimage-remove "Foo"
+  assert_launcher_gone
+  [ -e "$nested" ]
+  [[ $output == *"it is outside Applications"* ]]
+}
+
+@test "remove: keeps a symlink payload and does not touch its target" {
+  local link target mode
+  install_fixture Foo.AppImage "Foo"
+  target="$TESTROOT/payload-target"
+  link="$APPS_DIR/linked.AppImage"
+  printf 'target-bytes\n' >"$target"
+  chmod 600 "$target"
+  mode=$(stat -c '%a' -- "$target")
+  ln -s "$target" "$link"
+  point_payload "$DESKTOP_DIR/Foo.desktop" "$link"
+  run omarchy-appimage-remove "Foo"
+  assert_launcher_gone
+  [ -L "$link" ]
+  [ "$(readlink "$link")" = "$target" ]
+  [ "$(cat "$target")" = "target-bytes" ]
+  [ "$(stat -c '%a' -- "$target")" = "$mode" ]
+  [[ $output == *"it is outside Applications"* ]]
+}
+
+@test "remove: keeps a payload another launcher names in Exec" {
+  install_fixture Foo.AppImage "Foo"
+  printf '%s\n' '[Desktop Entry]' 'Type=Application' "Exec=$APPS_DIR/Foo.AppImage %U" \
+    >"$DESKTOP_DIR/other.desktop"
+  run omarchy-appimage-remove "Foo"
+  assert_launcher_gone
+  [ -e "$APPS_DIR/Foo.AppImage" ]
+  [ -e "$DESKTOP_DIR/other.desktop" ]
+  [[ $output == *"another launcher still uses it"* ]]
+}
+
+@test "remove: keeps a payload another launcher names in TryExec" {
+  install_fixture Foo.AppImage "Foo"
+  printf '%s\n' '[Desktop Entry]' 'Type=Application' "TryExec=$APPS_DIR/Foo.AppImage" \
+    >"$DESKTOP_DIR/other.desktop"
+  run omarchy-appimage-remove "Foo"
+  assert_launcher_gone
+  [ -e "$APPS_DIR/Foo.AppImage" ]
+  [[ $output == *"another launcher still uses it"* ]]
+}
+
+@test "remove: keeps a payload another launcher names in X-AppImage-Payload" {
+  install_fixture Foo.AppImage "Foo"
+  printf '%s\n' '[Desktop Entry]' 'Type=Application' "X-AppImage-Payload=$APPS_DIR/Foo.AppImage" \
+    >"$DESKTOP_DIR/other.desktop"
+  run omarchy-appimage-remove "Foo"
+  assert_launcher_gone
+  [ -e "$APPS_DIR/Foo.AppImage" ]
+  [[ $output == *"another launcher still uses it"* ]]
+}
+
+@test "remove: refuses a name containing .. or a slash and creates no lock" {
+  printf 'secret\n' >"$TESTROOT/secret"
+  run omarchy-appimage-remove '../Foo'
+  [ "$status" -ne 0 ]
+  [[ $output == *"no AppImage launcher named ../Foo"* ]]
+  [ ! -e "$XDG_RUNTIME_DIR/omarchy-appimage-install.lock" ]
+  [ ! -e "$APPS_DIR/.install.lock" ]
+  [ "$(cat "$TESTROOT/secret")" = "secret" ]
+
+  run omarchy-appimage-remove 'Foo/Bar'
+  [ "$status" -ne 0 ]
+  [[ $output == *"no AppImage launcher named Foo/Bar"* ]]
+  [ ! -e "$XDG_RUNTIME_DIR/omarchy-appimage-install.lock" ]
+
+  run omarchy-appimage-remove 'Foo..Bar'
+  [ "$status" -ne 0 ]
+  [[ $output == *"no AppImage launcher named Foo..Bar"* ]]
+  [ ! -e "$XDG_RUNTIME_DIR/omarchy-appimage-install.lock" ]
+  [ -z "$(ls -A "$DESKTOP_DIR")" ]
+  [ -z "$(ls -A "$APPS_DIR")" ]
+}
+
+@test "remove: a foreign desktop name is left byte-identical" {
+  local mode sum
+  printf 'foreign-bytes\n' >"$DESKTOP_DIR/Notes.desktop"
+  chmod 640 "$DESKTOP_DIR/Notes.desktop"
+  mode=$(stat -c '%a' -- "$DESKTOP_DIR/Notes.desktop")
+  sum=$(sha256sum -- "$DESKTOP_DIR/Notes.desktop" | awk 'NR==1 { print $1 }')
+  run omarchy-appimage-remove "Notes"
+  [ "$status" -ne 0 ]
+  [[ $output == *"no AppImage launcher named Notes"* ]]
+  [ -f "$DESKTOP_DIR/Notes.desktop" ]
+  [ ! -L "$DESKTOP_DIR/Notes.desktop" ]
+  [ "$(stat -c '%a' -- "$DESKTOP_DIR/Notes.desktop")" = "$mode" ]
+  [ "$(sha256sum -- "$DESKTOP_DIR/Notes.desktop" | awk 'NR==1 { print $1 }')" = "$sum" ]
+  [ -z "$(ls -A "$APPS_DIR")" ]
+  [ -z "$(find "$ICON_BASE" -name 'notes.*' -print -quit)" ]
+}
+
+@test "remove: a fifo desktop does not block removal of our launcher" {
+  install_fixture Foo.AppImage "Foo"
+  mkfifo "$DESKTOP_DIR/block.desktop"
+  run timeout 5 omarchy-appimage-remove "Foo"
+  [ "$status" -eq 0 ]
+  [ ! -e "$DESKTOP_DIR/Foo.desktop" ]
+  [ ! -e "$APPS_DIR/Foo.AppImage" ]
+  [ -p "$DESKTOP_DIR/block.desktop" ]
+}
+
+@test "remove: removal and shortcut edits stop when the install lock is held" {
+  local lock holder p1 p2 p3 s1 s2 s3 before i
+  install_fixture Foo.AppImage "Foo"
+  cp "$DESKTOP_DIR/Foo.desktop" "$TESTROOT/before-desktop"
+  before=$(sha256sum -- "$APPS_DIR/Foo.AppImage" | awk 'NR==1 { print $1 }')
+  lock="$XDG_RUNTIME_DIR/omarchy-appimage-install.lock"
+  [ -f "$lock" ]
+  [ "$(stat -c '%a' -- "$lock")" = "600" ]
+  flock -x "$lock" -c 'sleep 45' &
+  holder=$!
+  for i in $(seq 1 50); do
+    if ! flock -n "$lock" true; then
+      break
+    fi
+    sleep 0.05
+  done
+  if flock -n "$lock" true; then
+    kill "$holder" 2>/dev/null || true
+    wait "$holder" 2>/dev/null || true
+    echo "install lock was not held" >&2
+    return 1
+  fi
+  omarchy-appimage-remove "Foo" >"$TESTROOT/rm.out" 2>&1 &
+  p1=$!
+  omarchy-appimage-remove --drop-duplicates >"$TESTROOT/hide.out" 2>&1 &
+  p2=$!
+  omarchy-appimage-remove --show-shortcuts >"$TESTROOT/show.out" 2>&1 &
+  p3=$!
+  s1=0
+  s2=0
+  s3=0
+  wait "$p1" || s1=$?
+  wait "$p2" || s2=$?
+  wait "$p3" || s3=$?
+  kill "$holder" 2>/dev/null || true
+  wait "$holder" 2>/dev/null || true
+  [ "$s1" -ne 0 ]
+  [ "$s2" -ne 0 ]
+  [ "$s3" -ne 0 ]
+  [[ $(cat "$TESTROOT/rm.out") == *"Another install or removal is running."* ]]
+  [[ $(cat "$TESTROOT/hide.out") == *"Another install or removal is running."* ]]
+  [[ $(cat "$TESTROOT/show.out") == *"Another install or removal is running."* ]]
+  cmp -s "$TESTROOT/before-desktop" "$DESKTOP_DIR/Foo.desktop"
+  [ "$(sha256sum -- "$APPS_DIR/Foo.AppImage" | awk 'NR==1 { print $1 }')" = "$before" ]
+  [ -n "$(find "$ICON_BASE" -type f -name 'foo.*')" ]
+}
+
+@test "remove: rewrite_launcher does not replace a launcher that became a symlink" {
+  local dir sentinel
+  install_fixture Foo.AppImage "Foo"
+  printf '%s\n' '[Desktop Entry]' 'Type=Application' "Exec=$APPS_DIR/Foo.AppImage" \
+    >"$DESKTOP_DIR/own.desktop"
+  sentinel="$TESTROOT/launcher-sentinel"
+  cp "$DESKTOP_DIR/Foo.desktop" "$sentinel"
+  dir="$TESTROOT/mktemp-bin"
+  mkdir -p "$dir"
+  cat >"$dir/mktemp" <<EOF
+#!/bin/bash
+if [[ \$* == *.appimage-desktop* ]]; then
+  out=\$(/usr/bin/mktemp "\$@") || exit \$?
+  rm -f -- "$DESKTOP_DIR/Foo.desktop"
+  ln -s -- "$sentinel" "$DESKTOP_DIR/Foo.desktop"
+  printf '%s\n' "\$out"
+  exit 0
+fi
+exec /usr/bin/mktemp "\$@"
+EOF
+  chmod +x "$dir/mktemp"
+  cp "$sentinel" "$TESTROOT/sentinel-before"
+  run env PATH="$dir:$PATH" omarchy-appimage-remove --drop-duplicates
+  [ "$status" -eq 0 ]
+  [ -L "$DESKTOP_DIR/Foo.desktop" ]
+  [ "$(readlink "$DESKTOP_DIR/Foo.desktop")" = "$sentinel" ]
+  cmp -s "$TESTROOT/sentinel-before" "$sentinel"
+  [ -e "$APPS_DIR/Foo.AppImage" ]
+  [ -z "$(find "$DESKTOP_DIR" -name '.appimage-desktop.*' -print -quit)" ]
+  ! grep -qx 'NoDisplay=true' "$sentinel"
+}

@@ -1651,6 +1651,10 @@ EOF
   [ ! -e /tmp/omarchy-appimage-install.lock ]
   [ -e "$HOME/Downloads/Foo.AppImage" ]
   [ ! -e "$DESKTOP_DIR/Foo.desktop" ]
+  [ ! -e "$APPS_DIR/Foo.AppImage" ]
+  [ ! -e "$ICONS_DIR/foo.png" ]
+  [ -z "$(find "$DESKTOP_DIR" -name '.appimage-launcher.*' -print -quit)" ]
+  [ -z "$(find "$HOME/.cache/omarchy-appimage" -mindepth 1 -print -quit 2>/dev/null)" ]
 }
 
 # Lock refusal is before publish. The download (the only copy) stays put.
@@ -1850,4 +1854,366 @@ assert_foo_unpublished() {
   [ "$(stat -c '%h' -- "$lock")" = "1" ]
   [ "$(stat -c '%u' -- "$lock")" = "$(id -u)" ]
   [ -x "$APPS_DIR/Bar.AppImage" ]
+}
+
+point_payload() {
+  local desktop=$1 path=$2
+  sed -i "s|^X-AppImage-Payload=.*|X-AppImage-Payload=${path}|" "$desktop"
+}
+
+install_same_app() {
+  make_appimage "$HOME/Downloads/App-1.0.AppImage" --name "Same App" --version "1.0"
+  omarchy-appimage-install "$HOME/Downloads/App-1.0.AppImage" >/dev/null
+}
+
+replace_same_app() {
+  make_appimage "$HOME/Downloads/App-2.0.AppImage" --name "Same App" --version "2.0"
+  run omarchy-appimage-install --replace "$HOME/Downloads/App-2.0.AppImage"
+}
+
+assert_same_app_replaced() {
+  [ "$status" -eq 0 ]
+  [ -e "$APPS_DIR/App-2.0.AppImage" ]
+  [ -f "$DESKTOP_DIR/Same App.desktop" ]
+  [ ! -L "$DESKTOP_DIR/Same App.desktop" ]
+  [ "$(desktop_key "$DESKTOP_DIR/Same App.desktop" X-AppImage-Version)" = "2.0" ]
+  [ -z "$(find "$DESKTOP_DIR" -name '.appimage-launcher.*' -print -quit)" ]
+}
+
+@test "install: --replace keeps a previous payload outside Applications" {
+  local outside
+  install_same_app
+  outside="$TESTROOT/kept.AppImage"
+  mv "$APPS_DIR/App-1.0.AppImage" "$outside"
+  point_payload "$DESKTOP_DIR/Same App.desktop" "$outside"
+  replace_same_app
+  assert_same_app_replaced
+  [ -e "$outside" ]
+  [[ $output == *"Kept the previous payload $outside: it is outside Applications"* ]]
+}
+
+@test "install: --replace keeps a previous payload in a subdirectory of Applications" {
+  local nested
+  install_same_app
+  nested="$APPS_DIR/nested/App-1.0.AppImage"
+  mkdir -p "$APPS_DIR/nested"
+  mv "$APPS_DIR/App-1.0.AppImage" "$nested"
+  point_payload "$DESKTOP_DIR/Same App.desktop" "$nested"
+  replace_same_app
+  assert_same_app_replaced
+  [ -e "$nested" ]
+  [[ $output == *"Kept the previous payload $nested: it is outside Applications"* ]]
+}
+
+@test "install: --replace keeps a symlink payload and does not touch its target" {
+  local link target mode
+  install_same_app
+  target="$TESTROOT/payload-target"
+  link="$APPS_DIR/linked.AppImage"
+  printf 'target-bytes\n' >"$target"
+  chmod 600 "$target"
+  mode=$(stat -c '%a' -- "$target")
+  ln -s "$target" "$link"
+  point_payload "$DESKTOP_DIR/Same App.desktop" "$link"
+  replace_same_app
+  assert_same_app_replaced
+  [ -L "$link" ]
+  [ "$(readlink "$link")" = "$target" ]
+  [ "$(cat "$target")" = "target-bytes" ]
+  [ "$(stat -c '%a' -- "$target")" = "$mode" ]
+  [[ $output == *"Kept the previous payload $link: it is outside Applications"* ]]
+}
+
+@test "install: --replace keeps a payload another launcher names in Exec" {
+  install_same_app
+  printf '%s\n' '[Desktop Entry]' 'Type=Application' 'Name=Other' \
+    "Exec=$APPS_DIR/App-1.0.AppImage %U" >"$DESKTOP_DIR/other.desktop"
+  replace_same_app
+  assert_same_app_replaced
+  [ -e "$APPS_DIR/App-1.0.AppImage" ]
+  [[ $output == *"Kept the previous payload $APPS_DIR/App-1.0.AppImage: another launcher still uses it"* ]]
+}
+
+@test "install: --replace keeps a payload another launcher names in TryExec" {
+  install_same_app
+  printf '%s\n' '[Desktop Entry]' 'Type=Application' 'Name=Other' \
+    "TryExec=$APPS_DIR/App-1.0.AppImage" >"$DESKTOP_DIR/other.desktop"
+  replace_same_app
+  assert_same_app_replaced
+  [ -e "$APPS_DIR/App-1.0.AppImage" ]
+  [[ $output == *"another launcher still uses it"* ]]
+}
+
+@test "install: --replace keeps a payload another launcher names in X-AppImage-Payload" {
+  install_same_app
+  printf '%s\n' '[Desktop Entry]' 'Type=Application' 'Name=Other' \
+    "X-AppImage-Payload=$APPS_DIR/App-1.0.AppImage" >"$DESKTOP_DIR/other.desktop"
+  replace_same_app
+  assert_same_app_replaced
+  [ -e "$APPS_DIR/App-1.0.AppImage" ]
+  [[ $output == *"another launcher still uses it"* ]]
+}
+
+@test "install: a symlink at the launcher is not replaced and strands no payload" {
+  local target mode sum
+  make_appimage "$HOME/Downloads/Foo.AppImage" --name "Foo"
+  target="$TESTROOT/user-desktop"
+  printf 'user-bytes\n' >"$target"
+  chmod 640 "$target"
+  mode=$(stat -c '%a' -- "$target")
+  sum=$(sha256sum -- "$target" | awk 'NR==1 { print $1 }')
+  ln -s "$target" "$DESKTOP_DIR/Foo.desktop"
+  run omarchy-appimage-install --replace "$HOME/Downloads/Foo.AppImage"
+  [ "$status" -ne 0 ]
+  [[ $output == *"is not an AppImage launcher from this plugin; refusing to replace it"* ]]
+  [ -L "$DESKTOP_DIR/Foo.desktop" ]
+  [ "$(readlink "$DESKTOP_DIR/Foo.desktop")" = "$target" ]
+  [ "$(stat -c '%a' -- "$target")" = "$mode" ]
+  [ "$(sha256sum -- "$target" | awk 'NR==1 { print $1 }')" = "$sum" ]
+  [ -e "$HOME/Downloads/Foo.AppImage" ]
+  [ ! -e "$APPS_DIR/Foo.AppImage" ]
+  [ -z "$(find "$APPS_DIR" -name '.payload.staging.*' -print -quit)" ]
+  [ -z "$(find "$DESKTOP_DIR" -name '.appimage-launcher.*' -print -quit)" ]
+}
+
+@test "install: a dangling launcher symlink is refused" {
+  make_appimage "$HOME/Downloads/Foo.AppImage" --name "Foo"
+  ln -s "$TESTROOT/missing-desktop" "$DESKTOP_DIR/Foo.desktop"
+  run omarchy-appimage-install "$HOME/Downloads/Foo.AppImage"
+  [ "$status" -ne 0 ]
+  [[ $output == *"is not an AppImage launcher from this plugin; refusing to replace it"* ]]
+  [ -L "$DESKTOP_DIR/Foo.desktop" ]
+  [ "$(readlink "$DESKTOP_DIR/Foo.desktop")" = "$TESTROOT/missing-desktop" ]
+  [ -e "$HOME/Downloads/Foo.AppImage" ]
+  [ ! -e "$APPS_DIR/Foo.AppImage" ]
+  run omarchy-appimage-install --replace "$HOME/Downloads/Foo.AppImage"
+  [ "$status" -ne 0 ]
+  [[ $output == *"refusing to replace it"* ]]
+  [ -L "$DESKTOP_DIR/Foo.desktop" ]
+  [ ! -e "$APPS_DIR/Foo.AppImage" ]
+}
+
+@test "install: --replace leaves a foreign desktop file byte-identical" {
+  local mode sum
+  make_appimage "$HOME/Downloads/Foo.AppImage" --name "Foo"
+  printf 'foreign desktop bytes\n' >"$DESKTOP_DIR/Foo.desktop"
+  chmod 640 "$DESKTOP_DIR/Foo.desktop"
+  mode=$(stat -c '%a' -- "$DESKTOP_DIR/Foo.desktop")
+  sum=$(sha256sum -- "$DESKTOP_DIR/Foo.desktop" | awk 'NR==1 { print $1 }')
+  run omarchy-appimage-install --replace "$HOME/Downloads/Foo.AppImage"
+  [ "$status" -ne 0 ]
+  [[ $output == *"is not an AppImage launcher from this plugin; refusing to replace it"* ]]
+  [ -f "$DESKTOP_DIR/Foo.desktop" ]
+  [ ! -L "$DESKTOP_DIR/Foo.desktop" ]
+  [ "$(stat -c '%a' -- "$DESKTOP_DIR/Foo.desktop")" = "$mode" ]
+  [ "$(sha256sum -- "$DESKTOP_DIR/Foo.desktop" | awk 'NR==1 { print $1 }')" = "$sum" ]
+  [ -e "$HOME/Downloads/Foo.AppImage" ]
+  [ ! -e "$APPS_DIR/Foo.AppImage" ]
+  [ -z "$(find "$DESKTOP_DIR" -name '.appimage-launcher.*' -print -quit)" ]
+}
+
+@test "install: --replace rewrites our launcher as a regular mode 0644 file" {
+  make_appimage "$HOME/Downloads/App-1.0.AppImage" --name "Same App" --version "1.0"
+  omarchy-appimage-install "$HOME/Downloads/App-1.0.AppImage" >/dev/null
+  make_appimage "$HOME/Downloads/App-2.0.AppImage" --name "Same App" --version "2.0"
+  run omarchy-appimage-install --replace "$HOME/Downloads/App-2.0.AppImage"
+  [ "$status" -eq 0 ]
+  [ -f "$DESKTOP_DIR/Same App.desktop" ]
+  [ ! -L "$DESKTOP_DIR/Same App.desktop" ]
+  [ "$(stat -c '%a' -- "$DESKTOP_DIR/Same App.desktop")" = "644" ]
+  [ "$(desktop_key "$DESKTOP_DIR/Same App.desktop" X-AppImage-Version)" = "2.0" ]
+  grep -q 'omarchy-launch-appimage' "$DESKTOP_DIR/Same App.desktop"
+  grep -q '^X-AppImage-Payload=' "$DESKTOP_DIR/Same App.desktop"
+  [ -z "$(find "$DESKTOP_DIR" -name '.appimage-launcher.*' -print -quit)" ]
+  run desktop-file-validate "$DESKTOP_DIR/Same App.desktop"
+  [ "$status" -eq 0 ]
+}
+
+@test "install: a new launcher is published with ln and leaves no temp file" {
+  local dir log
+  make_appimage "$HOME/Downloads/Foo.AppImage" --name "Foo"
+  dir="$TESTROOT/ln-bin"
+  log="$TESTROOT/ln.log"
+  mkdir -p "$dir"
+  cat >"$dir/ln" <<EOF
+#!/bin/bash
+printf '%s\n' "\$*" >>"$log"
+exec /usr/bin/ln "\$@"
+EOF
+  chmod +x "$dir/ln"
+  run env PATH="$dir:$PATH" omarchy-appimage-install "$HOME/Downloads/Foo.AppImage"
+  [ "$status" -eq 0 ]
+  [ -f "$DESKTOP_DIR/Foo.desktop" ]
+  [ ! -L "$DESKTOP_DIR/Foo.desktop" ]
+  [ "$(stat -c '%a' -- "$DESKTOP_DIR/Foo.desktop")" = "644" ]
+  [ -z "$(find "$DESKTOP_DIR" -name '.appimage-launcher.*' -print -quit)" ]
+  grep -F '.appimage-launcher.' "$log"
+  grep -F -- "$DESKTOP_DIR/Foo.desktop" "$log"
+}
+
+@test "install: a launcher name that appears during publish leaves no temp file" {
+  local dir
+  make_appimage "$HOME/Downloads/Foo.AppImage" --name "Foo"
+  dir="$TESTROOT/ln-bin"
+  mkdir -p "$dir"
+  cat >"$dir/ln" <<'EOF'
+#!/bin/bash
+plant=0
+for arg in "$@"; do
+  case $arg in
+  *.appimage-launcher.*) plant=1 ;;
+  esac
+done
+if [[ $plant -eq 1 ]]; then
+  dest="${@: -1}"
+  printf 'foreign-appeared\n' >"$dest"
+fi
+exec /usr/bin/ln "$@"
+EOF
+  chmod +x "$dir/ln"
+  run env PATH="$dir:$PATH" omarchy-appimage-install "$HOME/Downloads/Foo.AppImage"
+  [ "$status" -ne 0 ]
+  [[ $output == *"Could not publish the launcher $DESKTOP_DIR/Foo.desktop because that name appeared. Nothing was written there."* ]]
+  [ "$(cat "$DESKTOP_DIR/Foo.desktop")" = "foreign-appeared" ]
+  [ -z "$(find "$DESKTOP_DIR" -name '.appimage-launcher.*' -print -quit)" ]
+}
+
+@test "install: a fresh install does not overwrite an existing icon of that name" {
+  printf 'kept-icon\n' >"$ICONS_DIR/foo.png"
+  chmod 644 "$ICONS_DIR/foo.png"
+  make_appimage "$HOME/Downloads/Foo.AppImage" --name "Foo"
+  run omarchy-appimage-install "$HOME/Downloads/Foo.AppImage"
+  [ "$status" -eq 0 ]
+  [ "$(cat "$ICONS_DIR/foo.png")" = "kept-icon" ]
+  [[ $output == *"Kept the existing icon named foo; using a generic one."* ]]
+  [ "$(desktop_key "$DESKTOP_DIR/Foo.desktop" Icon)" = "application-x-executable" ]
+}
+
+@test "install: a fresh install does not write through an icon symlink" {
+  local target
+  target="$TESTROOT/icon-target"
+  printf 'sentinel-icon\n' >"$target"
+  ln -s "$target" "$ICONS_DIR/foo.png"
+  make_appimage "$HOME/Downloads/Foo.AppImage" --name "Foo"
+  run omarchy-appimage-install "$HOME/Downloads/Foo.AppImage"
+  [ "$status" -eq 0 ]
+  [ -L "$ICONS_DIR/foo.png" ]
+  [ "$(readlink "$ICONS_DIR/foo.png")" = "$target" ]
+  [ "$(cat "$target")" = "sentinel-icon" ]
+  [[ $output == *"Kept the existing icon named foo; using a generic one."* ]]
+  [ "$(desktop_key "$DESKTOP_DIR/Foo.desktop" Icon)" = "application-x-executable" ]
+}
+
+@test "install: replacing our launcher does not write through an icon symlink" {
+  local target
+  target="$TESTROOT/icon-target"
+  printf 'sentinel-icon\n' >"$target"
+  make_appimage "$HOME/Downloads/Foo.AppImage" --name "Foo" --version "1.0"
+  omarchy-appimage-install "$HOME/Downloads/Foo.AppImage" >/dev/null
+  rm -f "$ICONS_DIR/foo.png"
+  ln -s "$target" "$ICONS_DIR/foo.png"
+  make_appimage "$HOME/Downloads/Foo.AppImage" --name "Foo" --version "2.0"
+  run omarchy-appimage-install --replace "$HOME/Downloads/Foo.AppImage"
+  [ "$status" -eq 0 ]
+  [ "$(cat "$target")" = "sentinel-icon" ]
+  [ -f "$ICONS_DIR/foo.png" ]
+  [ ! -L "$ICONS_DIR/foo.png" ]
+}
+
+@test "install: chmod of a symlink payload does not change the target mode" {
+  local mode
+  make_appimage "$TESTROOT/real.AppImage" --name "Foo"
+  chmod a-x "$TESTROOT/real.AppImage"
+  mode=$(stat -c '%a' -- "$TESTROOT/real.AppImage")
+  ln -s "$TESTROOT/real.AppImage" "$APPS_DIR/Foo.AppImage"
+  run omarchy-appimage-install "$APPS_DIR/Foo.AppImage"
+  # A symlink at the payload path is an occupant. Install refuses it, and the
+  # refusal must not chmod the file the link points at.
+  [ "$status" -ne 0 ]
+  [[ $output == *"already exists in Applications"* ]]
+  [ -L "$APPS_DIR/Foo.AppImage" ]
+  [ "$(readlink "$APPS_DIR/Foo.AppImage")" = "$TESTROOT/real.AppImage" ]
+  [ "$(stat -c '%a' -- "$TESTROOT/real.AppImage")" = "$mode" ]
+}
+
+@test "install: a launcher planted while the lock is held is not overwritten" {
+  local lock holder inst found before mode log release i
+  make_appimage "$HOME/Downloads/Foo.AppImage" --name "Foo"
+  lock="$XDG_RUNTIME_DIR/omarchy-appimage-install.lock"
+  log="$TESTROOT/race.out"
+  release="$TESTROOT/release.fifo"
+  (umask 077 && : >"$lock")
+  mkfifo "$release"
+  # A fifo release, not a signal: the installer treats TERM as cancel.
+  flock -x "$lock" -c "read -r _ <'$release'" &
+  holder=$!
+  for i in $(seq 1 50); do
+    if ! flock -n "$lock" true; then
+      break
+    fi
+    sleep 0.05
+  done
+  if flock -n "$lock" true; then
+    printf '\n' >"$release" || true
+    wait "$holder" 2>/dev/null || true
+    echo "install lock was not held" >&2
+    return 1
+  fi
+  omarchy-appimage-install "$HOME/Downloads/Foo.AppImage" >"$log" 2>&1 &
+  inst=$!
+  found=0
+  for i in $(seq 1 300); do
+    if ps -o args= --ppid "$inst" | grep -q '[f]lock'; then
+      found=1
+      break
+    fi
+    if ! kill -0 "$inst" 2>/dev/null; then
+      break
+    fi
+    sleep 0.1
+  done
+  if [[ $found -ne 1 ]]; then
+    printf '\n' >"$release" || true
+    wait "$holder" 2>/dev/null || true
+    wait "$inst" 2>/dev/null || true
+    echo "install did not reach flock" >&2
+    cat "$log" >&2 || true
+    return 1
+  fi
+  cat >"$DESKTOP_DIR/Foo.desktop" <<EOF
+[Desktop Entry]
+Type=Application
+Name=Foo
+Exec=$REPO_ROOT/bin/omarchy-launch-appimage %U
+X-AppImage-Payload=$TESTROOT/not-the-new-payload
+EOF
+  before=$(sha256sum -- "$DESKTOP_DIR/Foo.desktop" | awk 'NR==1 { print $1 }')
+  mode=$(stat -c '%a' -- "$DESKTOP_DIR/Foo.desktop")
+  printf '\n' >"$release"
+  wait "$holder" || true
+  for i in $(seq 1 200); do
+    if ! kill -0 "$inst" 2>/dev/null; then
+      break
+    fi
+    sleep 0.1
+  done
+  status=0
+  if kill -0 "$inst" 2>/dev/null; then
+    status=1
+    echo "install still running after the lock was released" >&2
+    cat "$log" >&2 || true
+    kill "$inst" 2>/dev/null || true
+    wait "$inst" 2>/dev/null || true
+  else
+    wait "$inst" || status=$?
+  fi
+  [ "$status" -ne 0 ]
+  [[ $(cat "$log") == *"already exists"* ]]
+  [ -f "$DESKTOP_DIR/Foo.desktop" ]
+  [ ! -L "$DESKTOP_DIR/Foo.desktop" ]
+  [ "$(stat -c '%a' -- "$DESKTOP_DIR/Foo.desktop")" = "$mode" ]
+  [ "$(sha256sum -- "$DESKTOP_DIR/Foo.desktop" | awk 'NR==1 { print $1 }')" = "$before" ]
+  [ -e "$HOME/Downloads/Foo.AppImage" ]
+  [ ! -e "$APPS_DIR/Foo.AppImage" ]
+  [ -z "$(find "$APPS_DIR" -name '.payload.staging.*' -print -quit)" ]
 }

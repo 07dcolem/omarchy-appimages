@@ -83,3 +83,20 @@ teardown() { harness_teardown; }
   run grep -c 'omarchy-appimage-integration' "$MENU_FILE"
   [ "$status" -ne 0 ]
 }
+
+@test "menu: a symlink destination is not written through" {
+  local target mode
+  target="$TESTROOT/menu-target"
+  printf 'user menu\n' >"$target"
+  chmod 640 "$target"
+  mode=$(stat -c '%a' -- "$target")
+  ln -s "$target" "$MENU_FILE"
+  run "$REPO_ROOT/menu/omarchy-appimage-menu" add "$MENU_FILE"
+  [ "$status" -ne 0 ]
+  [[ $output == *"Refusing a symlink at $MENU_FILE."* ]]
+  [ -L "$MENU_FILE" ]
+  [ "$(readlink "$MENU_FILE")" = "$target" ]
+  [ "$(cat "$target")" = "user menu" ]
+  [ "$(stat -c '%a' -- "$target")" = "$mode" ]
+  [ -z "$(find "$TESTROOT" -name '.appimage-menu.*' -print -quit)" ]
+}
