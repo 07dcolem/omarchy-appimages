@@ -5,6 +5,17 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.1.24 - 2026-12-05
+
+### Fixed
+
+- Replacing or removing an AppImage keeps the previous payload when another launcher cannot be read, is not a regular file, or the launcher directory cannot be listed.
+- Replacing or removing an AppImage deletes an icon only when that launcher recorded the file. A pre-existing icon, a generic icon, and a launcher with no recorded icon are left in place.
+
+### Changed
+
+- Plugin version is 0.1.24.
+
 ## 0.1.23 - 2026-12-05
 
 ### Fixed

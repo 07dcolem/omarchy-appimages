@@ -642,11 +642,14 @@ teardown() { harness_teardown; }
   make_appimage "$HOME/Downloads/App-1.0.AppImage" --name "Same App" --icon-128
   omarchy-appimage-install "$HOME/Downloads/App-1.0.AppImage"
   [ -f "$ICON_BASE/128x128/apps/same-app.png" ]
+  [ "$(desktop_key "$DESKTOP_DIR/Same App.desktop" X-AppImage-Icon)" = "$ICON_BASE/128x128/apps/same-app.png" ]
 
   make_appimage "$HOME/Downloads/App-2.0.AppImage" --name "Same App"
   omarchy-appimage-install "$HOME/Downloads/App-2.0.AppImage" --replace
 
   [ ! -e "$ICON_BASE/128x128/apps/same-app.png" ]
+  [ -f "$ICONS_DIR/same-app.png" ]
+  [ "$(desktop_key "$DESKTOP_DIR/Same App.desktop" X-AppImage-Icon)" = "$ICONS_DIR/same-app.png" ]
   [ "$(find "$ICON_BASE" -name 'same-app.*' -type f | wc -l)" -eq 1 ]
 }
 
@@ -2105,9 +2108,11 @@ EOF
 }
 
 @test "install: replacing our launcher does not write through an icon symlink" {
-  local target
+  local target mode
   target="$TESTROOT/icon-target"
   printf 'sentinel-icon\n' >"$target"
+  chmod 600 "$target"
+  mode=$(stat -c '%a' -- "$target")
   make_appimage "$HOME/Downloads/Foo.AppImage" --name "Foo" --version "1.0"
   omarchy-appimage-install "$HOME/Downloads/Foo.AppImage" >/dev/null
   rm -f "$ICONS_DIR/foo.png"
@@ -2116,8 +2121,15 @@ EOF
   run omarchy-appimage-install --replace "$HOME/Downloads/Foo.AppImage"
   [ "$status" -eq 0 ]
   [ "$(cat "$target")" = "sentinel-icon" ]
-  [ -f "$ICONS_DIR/foo.png" ]
-  [ ! -L "$ICONS_DIR/foo.png" ]
+  [ "$(stat -c '%a' -- "$target")" = "$mode" ]
+  # The recorded path is a symlink now, so replace neither writes through it
+  # nor unlinks it.
+  [ -L "$ICONS_DIR/foo.png" ]
+  [ "$(readlink "$ICONS_DIR/foo.png")" = "$target" ]
+  [ "$(desktop_key "$DESKTOP_DIR/Foo.desktop" Icon)" = "application-x-executable" ]
+  [ -z "$(desktop_key "$DESKTOP_DIR/Foo.desktop" X-AppImage-Icon)" ]
+  [[ $output == *"Kept the existing icon named foo; using a generic one."* ]]
+  [[ $output == *"Left the icon in place: it is outside the icon directory"* ]]
 }
 
 @test "install: chmod of a symlink payload does not change the target mode" {
@@ -2216,4 +2228,187 @@ EOF
   [ -e "$HOME/Downloads/Foo.AppImage" ]
   [ ! -e "$APPS_DIR/Foo.AppImage" ]
   [ -z "$(find "$APPS_DIR" -name '.payload.staging.*' -print -quit)" ]
+}
+
+restore_launcher_modes() {
+  chmod u+rwx -- "$DESKTOP_DIR/locked.desktop" 2>/dev/null || true
+  chmod u+rwx -- "$DESKTOP_DIR/locked-dir" 2>/dev/null || true
+}
+
+@test "install: --replace keeps the payload when another launcher is unreadable" {
+  install_same_app
+  printf '%s\n' '[Desktop Entry]' 'Type=Application' >"$DESKTOP_DIR/locked.desktop"
+  chmod 000 "$DESKTOP_DIR/locked.desktop"
+  make_appimage "$HOME/Downloads/App-2.0.AppImage" --name "Same App" --version "2.0"
+  run timeout 5 omarchy-appimage-install --replace "$HOME/Downloads/App-2.0.AppImage"
+  restore_launcher_modes
+  assert_same_app_replaced
+  [ -e "$APPS_DIR/App-1.0.AppImage" ]
+  [[ $output == *"Kept the previous payload $APPS_DIR/App-1.0.AppImage: it may still be in use"* ]]
+  [[ $output == *"You can now find"* ]]
+}
+
+@test "install: --replace keeps the payload when another launcher is oversized" {
+  install_same_app
+  dd if=/dev/zero of="$DESKTOP_DIR/big.desktop" bs=65537 count=1 status=none
+  make_appimage "$HOME/Downloads/App-2.0.AppImage" --name "Same App" --version "2.0"
+  run timeout 5 omarchy-appimage-install --replace "$HOME/Downloads/App-2.0.AppImage"
+  assert_same_app_replaced
+  [ -e "$APPS_DIR/App-1.0.AppImage" ]
+  [[ $output == *"Kept the previous payload $APPS_DIR/App-1.0.AppImage: it may still be in use"* ]]
+  [[ $output == *"You can now find"* ]]
+}
+
+@test "install: --replace keeps the payload when another launcher is a symlink" {
+  install_same_app
+  printf '%s\n' '[Desktop Entry]' 'Type=Application' >"$DESKTOP_DIR/real-other.desktop"
+  ln -s "$DESKTOP_DIR/real-other.desktop" "$DESKTOP_DIR/link.desktop"
+  make_appimage "$HOME/Downloads/App-2.0.AppImage" --name "Same App" --version "2.0"
+  run timeout 5 omarchy-appimage-install --replace "$HOME/Downloads/App-2.0.AppImage"
+  assert_same_app_replaced
+  [ -e "$APPS_DIR/App-1.0.AppImage" ]
+  [ -L "$DESKTOP_DIR/link.desktop" ]
+  [[ $output == *"Kept the previous payload $APPS_DIR/App-1.0.AppImage: it may still be in use"* ]]
+  [[ $output == *"You can now find"* ]]
+}
+
+@test "install: --replace keeps the payload when another launcher is a fifo" {
+  install_same_app
+  mkfifo "$DESKTOP_DIR/pipe.desktop"
+  make_appimage "$HOME/Downloads/App-2.0.AppImage" --name "Same App" --version "2.0"
+  run timeout 5 omarchy-appimage-install --replace "$HOME/Downloads/App-2.0.AppImage"
+  assert_same_app_replaced
+  [ -e "$APPS_DIR/App-1.0.AppImage" ]
+  [ -p "$DESKTOP_DIR/pipe.desktop" ]
+  [[ $output == *"Kept the previous payload $APPS_DIR/App-1.0.AppImage: it may still be in use"* ]]
+  [[ $output == *"You can now find"* ]]
+}
+
+@test "install: --replace keeps the payload when the launcher directory cannot be listed" {
+  install_same_app
+  mkdir -p "$DESKTOP_DIR/locked-dir"
+  chmod 000 "$DESKTOP_DIR/locked-dir"
+  make_appimage "$HOME/Downloads/App-2.0.AppImage" --name "Same App" --version "2.0"
+  run timeout 5 omarchy-appimage-install --replace "$HOME/Downloads/App-2.0.AppImage"
+  restore_launcher_modes
+  assert_same_app_replaced
+  [ -e "$APPS_DIR/App-1.0.AppImage" ]
+  [[ $output == *"Kept the previous payload $APPS_DIR/App-1.0.AppImage: it may still be in use"* ]]
+  [[ $output == *"You can now find"* ]]
+}
+
+@test "install: a pre-existing icon survives replace and remove" {
+  local mode sum
+  printf 'kept-icon\n' >"$ICONS_DIR/foo.png"
+  chmod 640 "$ICONS_DIR/foo.png"
+  mode=$(stat -c '%a' -- "$ICONS_DIR/foo.png")
+  sum=$(sha256sum -- "$ICONS_DIR/foo.png" | awk 'NR==1 { print $1 }')
+  make_appimage "$HOME/Downloads/Foo.AppImage" --name "Foo" --version "1.0"
+  run omarchy-appimage-install "$HOME/Downloads/Foo.AppImage"
+  [ "$status" -eq 0 ]
+  [ "$(desktop_key "$DESKTOP_DIR/Foo.desktop" Icon)" = "application-x-executable" ]
+  [ -z "$(desktop_key "$DESKTOP_DIR/Foo.desktop" X-AppImage-Icon)" ]
+  [ "$(stat -c '%a' -- "$ICONS_DIR/foo.png")" = "$mode" ]
+  [ "$(sha256sum -- "$ICONS_DIR/foo.png" | awk 'NR==1 { print $1 }')" = "$sum" ]
+
+  make_appimage "$HOME/Downloads/Foo.AppImage" --name "Foo" --version "2.0"
+  run omarchy-appimage-install --replace "$HOME/Downloads/Foo.AppImage"
+  [ "$status" -eq 0 ]
+  [ "$(desktop_key "$DESKTOP_DIR/Foo.desktop" X-AppImage-Version)" = "2.0" ]
+  [ -z "$(desktop_key "$DESKTOP_DIR/Foo.desktop" X-AppImage-Icon)" ]
+  [ "$(desktop_key "$DESKTOP_DIR/Foo.desktop" Icon)" = "application-x-executable" ]
+  [ "$(stat -c '%a' -- "$ICONS_DIR/foo.png")" = "$mode" ]
+  [ "$(sha256sum -- "$ICONS_DIR/foo.png" | awk 'NR==1 { print $1 }')" = "$sum" ]
+  [[ $output == *"Left the icon in place: this launcher has no recorded icon."* ]]
+
+  run omarchy-appimage-remove "Foo"
+  [ "$status" -eq 0 ]
+  [ ! -e "$DESKTOP_DIR/Foo.desktop" ]
+  [ "$(stat -c '%a' -- "$ICONS_DIR/foo.png")" = "$mode" ]
+  [ "$(sha256sum -- "$ICONS_DIR/foo.png" | awk 'NR==1 { print $1 }')" = "$sum" ]
+  [[ $output == *"Left the icon in place: this launcher has no recorded icon."* ]]
+}
+
+@test "install: --replace rewrites the recorded icon in place" {
+  local before after
+  make_appimage "$HOME/Downloads/Foo.AppImage" --name "Foo" --version "1.0"
+  omarchy-appimage-install "$HOME/Downloads/Foo.AppImage" >/dev/null
+  before=$(sha256sum -- "$ICONS_DIR/foo.png" | awk 'NR==1 { print $1 }')
+  [ "$(desktop_key "$DESKTOP_DIR/Foo.desktop" X-AppImage-Icon)" = "$ICONS_DIR/foo.png" ]
+  make_appimage "$HOME/Downloads/Foo.AppImage" --name "Foo" --version "2.0" --icon-1024
+  run omarchy-appimage-install --replace "$HOME/Downloads/Foo.AppImage"
+  [ "$status" -eq 0 ]
+  [ -f "$ICONS_DIR/foo.png" ]
+  after=$(sha256sum -- "$ICONS_DIR/foo.png" | awk 'NR==1 { print $1 }')
+  [ "$after" != "$before" ]
+  [ "$(desktop_key "$DESKTOP_DIR/Foo.desktop" X-AppImage-Icon)" = "$ICONS_DIR/foo.png" ]
+  [ "$(desktop_key "$DESKTOP_DIR/Foo.desktop" Icon)" = "foo" ]
+}
+
+@test "install: a generic icon install records no icon and later deletes none" {
+  local mode sum
+  make_appimage "$HOME/Downloads/Foo.AppImage" --name "Foo" --version "1.0" --no-icon
+  run omarchy-appimage-install "$HOME/Downloads/Foo.AppImage"
+  [ "$status" -eq 0 ]
+  [ "$(desktop_key "$DESKTOP_DIR/Foo.desktop" Icon)" = "application-x-executable" ]
+  [ -z "$(desktop_key "$DESKTOP_DIR/Foo.desktop" X-AppImage-Icon)" ]
+  printf 'decoy-icon\n' >"$ICONS_DIR/foo.png"
+  chmod 640 "$ICONS_DIR/foo.png"
+  mode=$(stat -c '%a' -- "$ICONS_DIR/foo.png")
+  sum=$(sha256sum -- "$ICONS_DIR/foo.png" | awk 'NR==1 { print $1 }')
+
+  make_appimage "$HOME/Downloads/Foo.AppImage" --name "Foo" --version "2.0" --no-icon
+  run omarchy-appimage-install --replace "$HOME/Downloads/Foo.AppImage"
+  [ "$status" -eq 0 ]
+  [ -z "$(desktop_key "$DESKTOP_DIR/Foo.desktop" X-AppImage-Icon)" ]
+  [ "$(stat -c '%a' -- "$ICONS_DIR/foo.png")" = "$mode" ]
+  [ "$(sha256sum -- "$ICONS_DIR/foo.png" | awk 'NR==1 { print $1 }')" = "$sum" ]
+
+  run omarchy-appimage-remove "Foo"
+  [ "$status" -eq 0 ]
+  [ "$(stat -c '%a' -- "$ICONS_DIR/foo.png")" = "$mode" ]
+  [ "$(sha256sum -- "$ICONS_DIR/foo.png" | awk 'NR==1 { print $1 }')" = "$sum" ]
+  [[ $output == *"Left the icon in place: this launcher has no recorded icon."* ]]
+}
+
+@test "install: --replace keeps a recorded icon another launcher names" {
+  local old
+  make_appimage "$HOME/Downloads/App-1.0.AppImage" --name "Same App" --version "1.0" --icon-128
+  omarchy-appimage-install "$HOME/Downloads/App-1.0.AppImage" >/dev/null
+  old="$ICON_BASE/128x128/apps/same-app.png"
+  [ -f "$old" ]
+  printf '%s\n' '[Desktop Entry]' 'Type=Application' "X-AppImage-Icon=$old" \
+    >"$DESKTOP_DIR/other.desktop"
+  make_appimage "$HOME/Downloads/App-2.0.AppImage" --name "Same App" --version "2.0"
+  run omarchy-appimage-install --replace "$HOME/Downloads/App-2.0.AppImage"
+  [ "$status" -eq 0 ]
+  [ -f "$old" ]
+  [ -f "$ICONS_DIR/same-app.png" ]
+  [ "$(desktop_key "$DESKTOP_DIR/Same App.desktop" X-AppImage-Icon)" = "$ICONS_DIR/same-app.png" ]
+  [[ $output == *"Left the icon in place: another launcher still uses it"* ]]
+}
+
+@test "install: --replace does not delete a recorded icon outside the icon directory" {
+  local outside mode sum kept_mode kept_sum
+  make_appimage "$HOME/Downloads/Foo.AppImage" --name "Foo" --version "1.0"
+  omarchy-appimage-install "$HOME/Downloads/Foo.AppImage" >/dev/null
+  outside="$TESTROOT/outside.png"
+  printf 'outside-bytes\n' >"$outside"
+  chmod 600 "$outside"
+  mode=$(stat -c '%a' -- "$outside")
+  sum=$(sha256sum -- "$outside" | awk 'NR==1 { print $1 }')
+  kept_mode=$(stat -c '%a' -- "$ICONS_DIR/foo.png")
+  kept_sum=$(sha256sum -- "$ICONS_DIR/foo.png" | awk 'NR==1 { print $1 }')
+  sed -i "s|^X-AppImage-Icon=.*|X-AppImage-Icon=${outside}|" "$DESKTOP_DIR/Foo.desktop"
+  make_appimage "$HOME/Downloads/Foo.AppImage" --name "Foo" --version "2.0"
+  run omarchy-appimage-install --replace "$HOME/Downloads/Foo.AppImage"
+  [ "$status" -eq 0 ]
+  [ "$(stat -c '%a' -- "$outside")" = "$mode" ]
+  [ "$(sha256sum -- "$outside" | awk 'NR==1 { print $1 }')" = "$sum" ]
+  [ "$(cat "$outside")" = "outside-bytes" ]
+  [ "$(stat -c '%a' -- "$ICONS_DIR/foo.png")" = "$kept_mode" ]
+  [ "$(sha256sum -- "$ICONS_DIR/foo.png" | awk 'NR==1 { print $1 }')" = "$kept_sum" ]
+  [ "$(desktop_key "$DESKTOP_DIR/Foo.desktop" Icon)" = "application-x-executable" ]
+  [ -z "$(desktop_key "$DESKTOP_DIR/Foo.desktop" X-AppImage-Icon)" ]
+  [[ $output == *"Left the icon in place: it is outside the icon directory"* ]]
 }

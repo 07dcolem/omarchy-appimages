@@ -147,36 +147,123 @@ launcher_is_ours() {
   grep -q '^X-AppImage-Payload=' -- "$file"
 }
 
-# True when some other desktop file names this payload. Fifos and symlinks are
-# skipped. A scan that cannot finish keeps the payload.
-other_launcher_uses_payload() {
-  local payload=$1 ignore=${2-} file count=0 size exec_line try_line stored
-  [[ -n $payload ]] || return 1
-  [[ -d $DESKTOP_DIR && ! -L $DESKTOP_DIR ]] || return 0
-  while IFS= read -r -d '' file; do
-    count=$((count + 1))
-    ((count <= 400)) || return 0
-    [[ -f $file && ! -L $file ]] || continue
-    [[ -n $ignore && $file == "$ignore" ]] && continue
-    size=$(stat -c '%s' -- "$file" 2>/dev/null || printf '999999999')
-    if [[ ! $size =~ ^[0-9]+$ ]] || ((size > 65536)); then
-      continue
-    fi
-    stored=$(desktop_payload_path "$file")
-    [[ -n $stored && $stored == "$payload" ]] && return 0
-    exec_line=$(sed -n 's/^Exec=//p' "$file" | head -1)
-    try_line=$(sed -n 's/^TryExec=//p' "$file" | head -1)
-    exec_mentions_payload "$exec_line" "$payload" && return 0
-    exec_mentions_payload "$try_line" "$payload" && return 0
-  done < <(find -P "$DESKTOP_DIR" -name '*.desktop' -type f -print0 2>/dev/null || true)
+# First line of a desktop key. Status 1 is a read error. Duplicated in
+# omarchy-appimage-remove; the two copies must stay in step.
+desktop_key_raw() {
+  local file=$1 key=$2 raw=""
+  raw=$(sed -n "s/^${key}=//p" "$file") || return 1
+  printf '%s' "${raw%%$'\n'*}"
+}
+
+# desktop_string_escape reversed: a leading \s and doubled backslashes.
+# Duplicated in omarchy-appimage-remove; the two copies must stay in step.
+desktop_key_unescaped() {
+  local raw=""
+  raw=$(desktop_key_raw "$1" "$2") || return 1
+  if [[ $raw == "\\s"* ]]; then
+    raw=" ${raw#\\s}"
+  fi
+  printf '%s' "${raw//\\\\/\\}"
+}
+
+# 0 when this launcher names the payload. 2 when the file cannot be read.
+# 1 when it does not name the payload. Exec and TryExec stay raw, matching
+# the previous scan. Duplicated in omarchy-appimage-remove.
+launcher_names_payload() {
+  local file=$1 payload=$2 stored="" exec_line="" try_line=""
+  stored=$(desktop_key_unescaped "$file" X-AppImage-Payload) || return 2
+  [[ -n $stored && $stored == "$payload" ]] && return 0
+  exec_line=$(desktop_key_raw "$file" Exec) || return 2
+  try_line=$(desktop_key_raw "$file" TryExec) || return 2
+  exec_mentions_payload "$exec_line" "$payload" && return 0
+  exec_mentions_payload "$try_line" "$payload" && return 0
   return 1
 }
 
-# Empty when $1 may be deleted. Otherwise a short reason: the path is not a
-# regular file directly in Applications, or another launcher still names it.
+# 0 when X-AppImage-Icon or an absolute Icon= is this path. 2 on a read
+# error. 1 when this launcher does not name the path.
+# Duplicated in omarchy-appimage-remove; the two copies must stay in step.
+launcher_names_icon() {
+  local file=$1 icon=$2 stored="" named=""
+  stored=$(desktop_key_unescaped "$file" X-AppImage-Icon) || return 2
+  [[ -n $stored && $stored == "$icon" ]] && return 0
+  named=$(desktop_key_unescaped "$file" Icon) || return 2
+  [[ $named == /* && $named == "$icon" ]] && return 0
+  return 1
+}
+
+# Scan every *.desktop except $1. $2 is payload or icon. $3 is the path.
+# Status 0: a readable launcher names it, the 400-file cap was hit, or the
+# launchers directory is missing or a symlink. Status 2: the scan cannot
+# prove the path is unused (listing error, or a candidate that is unreadable,
+# oversized, a symlink, not a regular file, or unreadable on read). Status 1
+# only after a complete scan finds no reference. Find's status is the
+# command's own status: a process substitution would hide it.
+# Duplicated in omarchy-appimage-remove; the two copies must stay in step.
+other_launcher_references() {
+  local ignore=$1 kind=$2 wanted=$3
+  local list="" file="" count=0 size="" status=0 match=1 verdict=1
+  [[ -n $wanted ]] || return 1
+  [[ -d $DESKTOP_DIR && ! -L $DESKTOP_DIR ]] || return 0
+  list=$(mktemp) || return 2
+  status=0
+  find -P "$DESKTOP_DIR" -name '*.desktop' -print0 >"$list" || status=$?
+  if ((status != 0)); then
+    rm -f -- "$list"
+    return 2
+  fi
+  while IFS= read -r -d '' file; do
+    count=$((count + 1))
+    if ((count > 400)); then
+      verdict=0
+      break
+    fi
+    if [[ -n $ignore && $file == "$ignore" ]]; then
+      continue
+    fi
+    if [[ -L $file || ! -f $file || ! -r $file ]]; then
+      verdict=2
+      break
+    fi
+    size=""
+    size=$(stat -c '%s' -- "$file") || size=""
+    if [[ ! $size =~ ^[0-9]+$ ]] || ((size > 65536)); then
+      verdict=2
+      break
+    fi
+    match=0
+    if [[ $kind == icon ]]; then
+      launcher_names_icon "$file" "$wanted" || match=$?
+    else
+      launcher_names_payload "$file" "$wanted" || match=$?
+    fi
+    if ((match == 0)); then
+      verdict=0
+      break
+    fi
+    if ((match != 1)); then
+      verdict=2
+      break
+    fi
+  done <"$list"
+  rm -f -- "$list"
+  return "$verdict"
+}
+
+# True (0) when some other desktop file names this payload, or the scan
+# cannot prove otherwise. False (1) only after a complete scan. Status 2 is
+# an incomplete scan. Duplicated in omarchy-appimage-remove.
+other_launcher_uses_payload() {
+  other_launcher_references "${2-}" payload "$1"
+}
+
+# Empty when $1 may be deleted. Otherwise a short reason. A readable launcher
+# that names the path, the 400-file cap, and a missing launchers directory say
+# another launcher still uses it. Any other scan doubt says it may still be
+# in use. Confinement failures stay "it is outside Applications".
 # Duplicated in omarchy-appimage-remove; the two copies must stay in step.
 payload_kept_reason() {
-  local path=$1 ignore=${2-} root real dir
+  local path=$1 ignore=${2-} root real dir status=0
   if [[ -L $path || ! -f $path ]]; then
     printf '%s\n' "it is outside Applications"
     return 0
@@ -198,11 +285,17 @@ payload_kept_reason() {
     printf '%s\n' "it is outside Applications"
     return 0
   fi
-  if other_launcher_uses_payload "$path" "$ignore"; then
+  status=0
+  other_launcher_uses_payload "$path" "$ignore" || status=$?
+  if ((status == 1)); then
+    return 1
+  fi
+  if ((status == 0)); then
     printf '%s\n' "another launcher still uses it"
     return 0
   fi
-  return 1
+  printf '%s\n' "it may still be in use"
+  return 0
 }
 
 refuse_not_our_launcher() {
@@ -544,20 +637,8 @@ read_desktop_without_exec() {
   fi
 }
 
-# Only regular files in $ICON_BASE/<size>/apps/. A symlink is not removed and
-# is not followed. An empty or odd name would turn the -name pattern into a
-# sweep of dotfiles, so that name removes nothing.
-remove_icons_for() {
-  local icon_name="$1" icon
-  [[ $icon_name =~ ^[a-z0-9][a-z0-9-]*$ ]] || return 0
-  [[ -d $ICON_BASE && ! -L $ICON_BASE ]] || return 0
-  while IFS= read -r -d '' icon; do
-    [[ -f $icon && ! -L $icon ]] || continue
-    rm -f -- "$icon"
-  done < <(find -P "$ICON_BASE" -mindepth 3 -maxdepth 3 -path '*/apps/*' -type f -name "$icon_name.*" -print0 2>/dev/null || true)
-}
-
 # True when this hicolor size directory is a real apps dir under ICON_BASE.
+# Duplicated in omarchy-appimage-remove; the two copies must stay in step.
 icon_dir_confined() {
   local dir=$1 parent base real rest
   parent=$(dirname -- "$dir")
@@ -571,13 +652,192 @@ icon_dir_confined() {
   [[ $rest == */apps && $rest != */*/* ]]
 }
 
-# True when any file or symlink of this icon name is already in an apps dir.
-icon_name_taken() {
-  local name=$1 found
-  [[ $name =~ ^[a-z0-9][a-z0-9-]*$ ]] || return 1
-  [[ -d $ICON_BASE && ! -L $ICON_BASE ]] || return 1
-  found=$(find -P "$ICON_BASE" -mindepth 3 -maxdepth 3 -path '*/apps/*' \( -type f -o -type l \) -name "$name.*" -print -quit 2>/dev/null || true)
-  [[ -n $found ]]
+# The absolute path this launcher recorded, or empty. A read error is empty
+# so the caller deletes nothing. Duplicated in omarchy-appimage-remove.
+recorded_icon_path() {
+  local file=$1 raw=""
+  [[ -f $file && ! -L $file && -r $file ]] || return 0
+  raw=$(desktop_key_unescaped "$file" X-AppImage-Icon) || return 0
+  printf '%s' "$raw"
+}
+
+# 0 when $1 may be written. 1 when a same-name icon we did not record is in
+# the way. 2 when the icon tree cannot be scanned. $2 is the path recorded
+# in the launcher being replaced, or empty on a fresh install.
+icon_write_decision() {
+  local dest=$1 recorded=${2-} name=$3
+  local list="" file="" status=0 verdict=0
+  [[ $name =~ ^[a-z0-9][a-z0-9-]*$ ]] || return 2
+  if [[ ! -e $ICON_BASE && ! -L $ICON_BASE ]]; then
+    return 0
+  fi
+  if [[ -L $ICON_BASE || ! -d $ICON_BASE ]]; then
+    return 2
+  fi
+  list=$(mktemp) || return 2
+  status=0
+  find -P "$ICON_BASE" -mindepth 3 -maxdepth 3 -path '*/apps/*' -name "$name.*" -print0 >"$list" || status=$?
+  if ((status != 0)); then
+    rm -f -- "$list"
+    return 2
+  fi
+  if [[ -e $dest || -L $dest ]]; then
+    if [[ -z $recorded || $dest != "$recorded" || ! -f $dest || -L $dest ]]; then
+      rm -f -- "$list"
+      return 1
+    fi
+  fi
+  verdict=0
+  while IFS= read -r -d '' file; do
+    if [[ -n $recorded && $file == "$recorded" ]]; then
+      continue
+    fi
+    if [[ $file == "$dest" ]]; then
+      continue
+    fi
+    verdict=1
+    break
+  done <"$list"
+  rm -f -- "$list"
+  return "$verdict"
+}
+
+# Link $1 onto a new name $2. An existing name, including a symlink, is left
+# in place. The temp name is one this process created.
+publish_new_icon() {
+  local src=$1 dest=$2 dir tmp=""
+  dir=$(dirname -- "$dest")
+  [[ -d $dir && ! -L $dir ]] || return 1
+  icon_dir_confined "$dir" || return 1
+  tmp=$(mktemp -p "$dir" ".appimage-icon.XXXXXXXXXX") || return 1
+  if ! cp --remove-destination -- "$src" "$tmp"; then
+    rm -f -- "$tmp"
+    return 1
+  fi
+  if [[ -e $dest || -L $dest ]]; then
+    rm -f -- "$tmp"
+    return 1
+  fi
+  if ! ln -T -- "$tmp" "$dest"; then
+    rm -f -- "$tmp"
+    return 1
+  fi
+  rm -f -- "$tmp" || true
+  [[ -f $dest && ! -L $dest ]]
+}
+
+# Sets ICON_INSTALLED_PATH when this run creates the icon or replaces the
+# regular file this launcher already recorded. Anything else keeps the
+# existing file and leaves the path unset.
+install_bundle_icon() {
+  local dest="" decision=0 icon_parent=""
+  ICON_INSTALLED_PATH=""
+  [[ -n $ICON_SRC && -f $ICON_SRC && ! -L $ICON_SRC ]] || return 0
+  EXT=$(icon_extension "$ICON_SRC")
+  ICON_DIR=$(icon_install_dir "$ICON_SRC" "$EXT")
+  dest="$ICON_DIR/$ICON_VALUE.$EXT"
+  icon_parent=$(dirname -- "$ICON_DIR")
+  if [[ -L $ICON_BASE || -L $icon_parent || -L $ICON_DIR ]]; then
+    echo "Could not install the bundle's icon; falling back to a generic one." >&2
+    return 0
+  fi
+  decision=0
+  icon_write_decision "$dest" "$OLD_ICON" "$ICON_VALUE" || decision=$?
+  if ((decision == 1)); then
+    echo "Kept the existing icon named $ICON_VALUE; using a generic one."
+    return 0
+  fi
+  if ((decision != 0)); then
+    echo "Could not install the bundle's icon; falling back to a generic one." >&2
+    return 0
+  fi
+  if ! mkdir -p -- "$ICON_DIR" 2>/dev/null; then
+    echo "Could not install the bundle's icon; falling back to a generic one." >&2
+    return 0
+  fi
+  if ! icon_dir_confined "$ICON_DIR"; then
+    echo "Could not install the bundle's icon; falling back to a generic one." >&2
+    return 0
+  fi
+  if [[ -e $dest || -L $dest ]]; then
+    if [[ -z $OLD_ICON || $dest != "$OLD_ICON" || ! -f $dest || -L $dest ]]; then
+      echo "Kept the existing icon named $ICON_VALUE; using a generic one."
+      return 0
+    fi
+    if ! cp --remove-destination -- "$ICON_SRC" "$dest"; then
+      echo "Could not install the bundle's icon; falling back to a generic one." >&2
+      return 0
+    fi
+  elif ! publish_new_icon "$ICON_SRC" "$dest"; then
+    if [[ -e $dest || -L $dest ]]; then
+      echo "Kept the existing icon named $ICON_VALUE; using a generic one."
+    else
+      echo "Could not install the bundle's icon; falling back to a generic one." >&2
+    fi
+    return 0
+  fi
+  if [[ -f $dest && ! -L $dest ]]; then
+    ICON_INSTALLED_PATH=$dest
+    gtk-update-icon-cache "$ICON_BASE" &>/dev/null || true
+  fi
+}
+
+# Empty when $1 may be deleted. A symlink, a non-regular file, or a path
+# outside the icon directory is not ours. Duplicated in omarchy-appimage-remove.
+icon_kept_reason() {
+  local path=$1 ignore=${2-} dir status=0
+  if [[ $path != /* || $path == *$'\n'* || $path == *$'\r'* || -L $path || ! -f $path ]]; then
+    printf '%s\n' "it is outside the icon directory"
+    return 0
+  fi
+  case $path in
+  *"/.." | *"/../"* | "..")
+    printf '%s\n' "it is outside the icon directory"
+    return 0
+    ;;
+  esac
+  dir=$(dirname -- "$path")
+  if ! icon_dir_confined "$dir"; then
+    printf '%s\n' "it is outside the icon directory"
+    return 0
+  fi
+  status=0
+  other_launcher_references "$ignore" icon "$path" || status=$?
+  if ((status == 1)); then
+    return 1
+  fi
+  if ((status == 0)); then
+    printf '%s\n' "another launcher still uses it"
+    return 0
+  fi
+  printf '%s\n' "it may still be in use"
+  return 0
+}
+
+# $3, when set, is the icon this run just published and must not be removed.
+# Duplicated in omarchy-appimage-remove; the two copies must stay in step.
+delete_recorded_icon() {
+  local path=$1 ignore=${2-} current=${3-} kept="" dir
+  if [[ -z $path ]]; then
+    echo "Left the icon in place: this launcher has no recorded icon."
+    return 0
+  fi
+  if [[ -n $current && $path == "$current" ]]; then
+    return 0
+  fi
+  if [[ -n $current && -e $path && -e $current && $path -ef $current ]]; then
+    return 0
+  fi
+  if kept=$(icon_kept_reason "$path" "$ignore"); then
+    echo "Left the icon in place: $kept"
+    return 0
+  fi
+  dir=$(dirname -- "$path")
+  if [[ -f $path && ! -L $path ]] && icon_dir_confined "$dir"; then
+    rm -f -- "$path"
+    return 0
+  fi
+  echo "Left the icon in place: it is outside the icon directory"
 }
 
 require_appimage() {
@@ -1363,6 +1623,7 @@ require_plain_name "$APP_NAME"
 
 DESKTOP_FILE="$DESKTOP_DIR/$APP_NAME.desktop"
 OLD_PAYLOAD=""
+OLD_ICON=""
 OLD_VERSION=""
 NEW_VERSION=$(desktop_value X-AppImage-Version)
 VERSION_SOURCE=""
@@ -1426,6 +1687,7 @@ elif [[ -e $DESKTOP_FILE ]]; then
     refuse_not_our_launcher
   fi
   OLD_PAYLOAD=$(desktop_payload_path "$DESKTOP_FILE")
+  OLD_ICON=$(recorded_icon_path "$DESKTOP_FILE")
   OLD_VERSION=$(sed -n 's/^X-AppImage-Version=//p' "$DESKTOP_FILE" | head -1)
 fi
 
@@ -1482,14 +1744,12 @@ fi
 
 # --- icon ---
 #
-# Sweep only when replacing our own launcher. A fresh install must not replace
-# an icon that already uses this name.
+# A fresh install leaves a same-name icon alone. A replace writes only onto
+# the regular file this launcher recorded, or into a name that does not exist.
+# The old recorded path is removed later, after the new launcher is in place.
 
 ICON_VALUE=$(safe_icon_name "$APP_NAME")
-if [[ $REPLACE == true ]]; then
-  remove_icons_for "$ICON_VALUE"
-fi
-
+ICON_INSTALLED_PATH=""
 ICON_SRC=""
 
 if [[ -d $WORKDIR/squashfs-root ]]; then
@@ -1508,28 +1768,13 @@ if [[ -d $WORKDIR/squashfs-root ]]; then
   fi
 fi
 
-ICON_INSTALLED=false
+# The payload is already published, so a failure here must not abort under
+# set -e and strand it with no launcher.
 if [[ -n $ICON_SRC && -f $ICON_SRC && ! -L $ICON_SRC ]]; then
-  EXT=$(icon_extension "$ICON_SRC")
-  ICON_DIR=$(icon_install_dir "$ICON_SRC" "$EXT")
-  icon_parent=$(dirname -- "$ICON_DIR")
-  # The payload is already published, so a failure here must not abort under
-  # set -e and strand it with no launcher. mkdir is not allowed to follow a
-  # symlink at the size directory or the apps directory.
-  if [[ -L $ICON_BASE || -L $icon_parent || -L $ICON_DIR ]]; then
-    echo "Could not install the bundle's icon; falling back to a generic one." >&2
-  elif [[ $REPLACE != true ]] && icon_name_taken "$ICON_VALUE"; then
-    echo "Kept the existing icon named $ICON_VALUE; using a generic one."
-  elif mkdir -p -- "$ICON_DIR" 2>/dev/null && icon_dir_confined "$ICON_DIR" \
-    && cp --remove-destination -- "$ICON_SRC" "$ICON_DIR/$ICON_VALUE.$EXT" 2>/dev/null; then
-    ICON_INSTALLED=true
-    gtk-update-icon-cache "$ICON_BASE" &>/dev/null || true
-  else
-    echo "Could not install the bundle's icon; falling back to a generic one." >&2
-  fi
+  install_bundle_icon
 fi
 
-if [[ $ICON_INSTALLED == false ]]; then
+if [[ -z $ICON_INSTALLED_PATH ]]; then
   [[ -n $ICON_SRC ]] || echo "No icon found inside the bundle; falling back to a generic one."
   ICON_VALUE="application-x-executable"
 fi
@@ -1594,6 +1839,11 @@ DESKTOP
   # The payload path, for removal and collision checks. Exec carries it too, but
   # only this key is ever read back.
   printf 'X-AppImage-Payload=%s\n' "$(desktop_string_escape "$TARGET")"
+  # Only a file this install created or replaced. A kept or generic icon has
+  # no key, so a later remove cannot sweep it by name.
+  if [[ -n $ICON_INSTALLED_PATH ]]; then
+    printf 'X-AppImage-Icon=%s\n' "$(desktop_string_escape "$ICON_INSTALLED_PATH")"
+  fi
 
   # Recorded so a later install can say what it is replacing.
   BUNDLE_VERSION=$(desktop_value X-AppImage-Version)
@@ -1649,6 +1899,12 @@ if [[ $REPLACE == true && -n $OLD_PAYLOAD && $OLD_PAYLOAD != "$TARGET" ]] \
   else
     echo "Kept the previous payload: it is outside Applications"
   fi
+fi
+
+# The new launcher is published. The previous icon goes only when this
+# launcher recorded that exact file and it is not the icon just installed.
+if [[ $REPLACE == true ]]; then
+  delete_recorded_icon "$OLD_ICON" "$DESKTOP_FILE" "$ICON_INSTALLED_PATH"
 fi
 
 update-desktop-database "$DESKTOP_DIR" &>/dev/null || true

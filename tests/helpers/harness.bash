@@ -77,6 +77,12 @@ harness_teardown() {
     echo "FATAL: a test created $REAL_OPEN_MIME" >&2
     return 1
   fi
+  # A failed test may leave a mode-000 launcher fixture behind. Restore
+  # ownership bits before deleting the throwaway tree. chmod -R does not
+  # follow symlinks, so this does not change a target outside the tree.
+  if [[ -n ${DESKTOP_DIR-} && -d $DESKTOP_DIR && ! -L $DESKTOP_DIR ]]; then
+    chmod -R u+rwx -- "$DESKTOP_DIR" 2>/dev/null || true
+  fi
   [[ -n ${TESTROOT-} ]] && rm -rf "$TESTROOT"
   return 0
 }

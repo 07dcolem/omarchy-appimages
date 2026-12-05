@@ -159,12 +159,14 @@ EOF
 
 @test "remove: deletes launcher, icon and payload together" {
   install_fixture Foo.AppImage "Foo"
+  [ "$(desktop_key "$DESKTOP_DIR/Foo.desktop" X-AppImage-Icon)" = "$ICONS_DIR/foo.png" ]
   run omarchy-appimage-remove "Foo"
   [ "$status" -eq 0 ]
 
   [ ! -e "$DESKTOP_DIR/Foo.desktop" ]
   [ ! -e "$APPS_DIR/Foo.AppImage" ]
   [ -z "$(ls -A "$ICONS_DIR")" ]
+  [[ $output != *"no recorded icon"* ]]
 }
 
 @test "remove: --keep-file preserves the payload only, in either argument order" {
@@ -265,16 +267,22 @@ DESK
   [ ! -e "$DESKTOP_DIR/Foo.desktop" ]
 }
 
-@test "remove: a launcher without the payload key still loses launcher and icon" {
+@test "remove: a launcher with no recorded icon keeps a same-name icon" {
+  local mode sum
   install_fixture Foo.AppImage "Foo"
-  # A launcher as an older version of this tool would have written it.
-  sed -i '/^X-AppImage-Payload=/d' "$DESKTOP_DIR/Foo.desktop"
+  # A launcher as an older version of this tool would have written it: the
+  # Exec marker, no payload key, and no recorded icon path.
+  sed -i '/^X-AppImage-Payload=/d; /^X-AppImage-Icon=/d' "$DESKTOP_DIR/Foo.desktop"
+  mode=$(stat -c '%a' -- "$ICONS_DIR/foo.png")
+  sum=$(sha256sum -- "$ICONS_DIR/foo.png" | awk 'NR==1 { print $1 }')
 
   run omarchy-appimage-remove "Foo"
   [ "$status" -eq 0 ]
   [ ! -e "$DESKTOP_DIR/Foo.desktop" ]
-  # The icon is keyed off the app name, so it goes regardless.
-  [ -z "$(find "$ICON_BASE" -type f -name 'foo.*')" ]
+  [ -f "$ICONS_DIR/foo.png" ]
+  [ "$(stat -c '%a' -- "$ICONS_DIR/foo.png")" = "$mode" ]
+  [ "$(sha256sum -- "$ICONS_DIR/foo.png" | awk 'NR==1 { print $1 }')" = "$sum" ]
+  [[ $output == *"Left the icon in place: this launcher has no recorded icon."* ]]
   # The payload cannot be located without the key, so it is left behind.
   [ -e "$APPS_DIR/Foo.AppImage" ]
 }
@@ -411,8 +419,13 @@ assert_launcher_gone() {
   run timeout 5 omarchy-appimage-remove "Foo"
   [ "$status" -eq 0 ]
   [ ! -e "$DESKTOP_DIR/Foo.desktop" ]
-  [ ! -e "$APPS_DIR/Foo.AppImage" ]
+  # The launcher is gone. A non-regular desktop file means the payload and
+  # the recorded icon may still be in use, so both stay.
+  [ -e "$APPS_DIR/Foo.AppImage" ]
+  [ -f "$ICONS_DIR/foo.png" ]
   [ -p "$DESKTOP_DIR/block.desktop" ]
+  [[ $output == *"Kept the previous payload $APPS_DIR/Foo.AppImage: it may still be in use"* ]]
+  [[ $output == *"Left the icon in place: it may still be in use"* ]]
 }
 
 @test "remove: removal and shortcut edits stop when the install lock is held" {
@@ -492,4 +505,123 @@ EOF
   [ -e "$APPS_DIR/Foo.AppImage" ]
   [ -z "$(find "$DESKTOP_DIR" -name '.appimage-desktop.*' -print -quit)" ]
   ! grep -qx 'NoDisplay=true' "$sentinel"
+}
+
+restore_launcher_modes() {
+  chmod u+rwx -- "$DESKTOP_DIR/locked.desktop" 2>/dev/null || true
+  chmod u+rwx -- "$DESKTOP_DIR/locked-dir" 2>/dev/null || true
+}
+
+@test "remove: keeps the payload when another launcher is unreadable" {
+  install_fixture Foo.AppImage "Foo"
+  printf '%s\n' '[Desktop Entry]' 'Type=Application' >"$DESKTOP_DIR/locked.desktop"
+  chmod 000 "$DESKTOP_DIR/locked.desktop"
+  run timeout 5 omarchy-appimage-remove "Foo"
+  restore_launcher_modes
+  [ "$status" -eq 0 ]
+  [ ! -e "$DESKTOP_DIR/Foo.desktop" ]
+  [ -e "$APPS_DIR/Foo.AppImage" ]
+  [ -f "$ICONS_DIR/foo.png" ]
+  [[ $output == *"Kept the previous payload $APPS_DIR/Foo.AppImage: it may still be in use"* ]]
+}
+
+@test "remove: keeps the payload when another launcher is oversized" {
+  install_fixture Foo.AppImage "Foo"
+  dd if=/dev/zero of="$DESKTOP_DIR/big.desktop" bs=65537 count=1 status=none
+  run timeout 5 omarchy-appimage-remove "Foo"
+  [ "$status" -eq 0 ]
+  [ ! -e "$DESKTOP_DIR/Foo.desktop" ]
+  [ -e "$APPS_DIR/Foo.AppImage" ]
+  [[ $output == *"Kept the previous payload $APPS_DIR/Foo.AppImage: it may still be in use"* ]]
+}
+
+@test "remove: keeps the payload when another launcher is a symlink" {
+  install_fixture Foo.AppImage "Foo"
+  printf '%s\n' '[Desktop Entry]' 'Type=Application' >"$DESKTOP_DIR/real-other.desktop"
+  ln -s "$DESKTOP_DIR/real-other.desktop" "$DESKTOP_DIR/link.desktop"
+  run timeout 5 omarchy-appimage-remove "Foo"
+  [ "$status" -eq 0 ]
+  [ ! -e "$DESKTOP_DIR/Foo.desktop" ]
+  [ -e "$APPS_DIR/Foo.AppImage" ]
+  [ -L "$DESKTOP_DIR/link.desktop" ]
+  [[ $output == *"Kept the previous payload $APPS_DIR/Foo.AppImage: it may still be in use"* ]]
+}
+
+@test "remove: keeps the payload when the launcher directory cannot be listed" {
+  install_fixture Foo.AppImage "Foo"
+  mkdir -p "$DESKTOP_DIR/locked-dir"
+  chmod 000 "$DESKTOP_DIR/locked-dir"
+  run timeout 5 omarchy-appimage-remove "Foo"
+  restore_launcher_modes
+  [ "$status" -eq 0 ]
+  [ ! -e "$DESKTOP_DIR/Foo.desktop" ]
+  [ -e "$APPS_DIR/Foo.AppImage" ]
+  [[ $output == *"Kept the previous payload $APPS_DIR/Foo.AppImage: it may still be in use"* ]]
+}
+
+@test "remove: keeps a recorded icon named by another launcher" {
+  local icon
+  install_fixture Foo.AppImage "Foo"
+  icon=$(desktop_key "$DESKTOP_DIR/Foo.desktop" X-AppImage-Icon)
+  printf '%s\n' '[Desktop Entry]' 'Type=Application' "X-AppImage-Icon=$icon" \
+    >"$DESKTOP_DIR/other.desktop"
+  run omarchy-appimage-remove "Foo"
+  [ "$status" -eq 0 ]
+  [ ! -e "$DESKTOP_DIR/Foo.desktop" ]
+  [ -f "$icon" ]
+  [[ $output == *"Left the icon in place: another launcher still uses it"* ]]
+}
+
+@test "remove: keeps a recorded icon named by another launcher Icon key" {
+  local icon
+  install_fixture Foo.AppImage "Foo"
+  icon=$(desktop_key "$DESKTOP_DIR/Foo.desktop" X-AppImage-Icon)
+  printf '%s\n' '[Desktop Entry]' 'Type=Application' "Icon=$icon" \
+    >"$DESKTOP_DIR/other.desktop"
+  run omarchy-appimage-remove "Foo"
+  [ "$status" -eq 0 ]
+  [ ! -e "$DESKTOP_DIR/Foo.desktop" ]
+  [ -f "$icon" ]
+  [[ $output == *"Left the icon in place: another launcher still uses it"* ]]
+}
+
+@test "remove: does not delete a recorded icon that is a symlink" {
+  local target mode
+  install_fixture Foo.AppImage "Foo"
+  target="$TESTROOT/icon-target"
+  printf 'target-bytes\n' >"$target"
+  chmod 600 "$target"
+  mode=$(stat -c '%a' -- "$target")
+  rm -f "$ICONS_DIR/foo.png"
+  ln -s "$target" "$ICONS_DIR/foo.png"
+  run omarchy-appimage-remove "Foo"
+  [ "$status" -eq 0 ]
+  [ ! -e "$DESKTOP_DIR/Foo.desktop" ]
+  [ -L "$ICONS_DIR/foo.png" ]
+  [ "$(readlink "$ICONS_DIR/foo.png")" = "$target" ]
+  [ "$(cat "$target")" = "target-bytes" ]
+  [ "$(stat -c '%a' -- "$target")" = "$mode" ]
+  [[ $output == *"Left the icon in place: it is outside the icon directory"* ]]
+}
+
+@test "remove: does not delete a recorded icon outside the icon directory" {
+  local outside mode sum icon_mode icon_sum
+  install_fixture Foo.AppImage "Foo"
+  outside="$TESTROOT/outside.png"
+  printf 'outside-bytes\n' >"$outside"
+  chmod 600 "$outside"
+  mode=$(stat -c '%a' -- "$outside")
+  sum=$(sha256sum -- "$outside" | awk 'NR==1 { print $1 }')
+  icon_mode=$(stat -c '%a' -- "$ICONS_DIR/foo.png")
+  icon_sum=$(sha256sum -- "$ICONS_DIR/foo.png" | awk 'NR==1 { print $1 }')
+  sed -i "s|^X-AppImage-Icon=.*|X-AppImage-Icon=${outside}|" "$DESKTOP_DIR/Foo.desktop"
+  run omarchy-appimage-remove "Foo"
+  [ "$status" -eq 0 ]
+  [ ! -e "$DESKTOP_DIR/Foo.desktop" ]
+  [ "$(cat "$outside")" = "outside-bytes" ]
+  [ "$(stat -c '%a' -- "$outside")" = "$mode" ]
+  [ "$(sha256sum -- "$outside" | awk 'NR==1 { print $1 }')" = "$sum" ]
+  [ "$(stat -c '%a' -- "$ICONS_DIR/foo.png")" = "$icon_mode" ]
+  [ "$(sha256sum -- "$ICONS_DIR/foo.png" | awk 'NR==1 { print $1 }')" = "$icon_sum" ]
+  [[ $output == *"Left the icon in place: it is outside the icon directory"* ]]
 }
