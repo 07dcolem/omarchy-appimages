@@ -1252,7 +1252,7 @@ PY
   [[ $output == *"No such file"* ]]
 }
 
-# A PATH stand-in, not a switch in the installer. It runs the real cp or mv,
+# A PATH stand-in, not a switch in the installer. It runs the real cp or ln,
 # then signals the installer at that step.
 signal_on_staging() {
   local tool="$1" dir="$TESTROOT/signal-bin"
@@ -1292,7 +1292,7 @@ EOF
   make_appimage "$HOME/Downloads/Foo.AppImage" --name "Foo"
   local before dir
   before=$(sha256sum -- "$HOME/Downloads/Foo.AppImage" | awk 'NR==1 { print $1 }')
-  dir=$(signal_on_staging mv)
+  dir=$(signal_on_staging ln)
   run env PATH="$dir:$PATH" omarchy-appimage-install "$HOME/Downloads/Foo.AppImage"
   [ "$status" -eq 130 ]
   [ -e "$HOME/Downloads/Foo.AppImage" ]
@@ -1451,4 +1451,204 @@ EOF
   [ ! -e "$APPS_DIR/Old.AppImage" ]
   [ -f "$DESKTOP_DIR/Same App.desktop" ]
   [ "$(desktop_key "$DESKTOP_DIR/Same App.desktop" X-AppImage-Version)" = "1.0" ]
+}
+
+# Plants an occupant at the publish link's destination, then runs the real ln.
+# The installer still calls ln, still holds the lock, and still decides what a
+# failed link means. This does not skip any of those.
+plant_on_publish_ln() {
+  local kind="$1" dir="$TESTROOT/plant-bin" sentinel="$TESTROOT/sentinel"
+  mkdir -p "$dir"
+  printf 'sentinel\n' >"$sentinel"
+  cat >"$dir/ln" <<EOF
+#!/bin/bash
+planted=0
+for arg in "\$@"; do
+  case \$arg in
+  *.payload.staging.*) planted=1 ;;
+  esac
+done
+if [[ \$planted -eq 1 ]]; then
+  dest="\${@: -1}"
+  case "$kind" in
+  file)
+    printf 'not-the-payload\n' >"\$dest"
+    ;;
+  symlink)
+    /usr/bin/ln -s -- "$sentinel" "\$dest"
+    ;;
+  esac
+fi
+exec /usr/bin/ln "\$@"
+EOF
+  chmod +x "$dir/ln"
+  printf '%s' "$dir"
+}
+
+@test "install: a destination created between the check and publish is not overwritten" {
+  make_appimage "$HOME/Downloads/Foo.AppImage" --name "Foo" --version "1.0"
+  local before dir
+  before=$(sha256sum -- "$HOME/Downloads/Foo.AppImage" | awk 'NR==1 { print $1 }')
+  dir=$(plant_on_publish_ln file)
+  run env PATH="$dir:$PATH" omarchy-appimage-install "$HOME/Downloads/Foo.AppImage"
+  [ "$status" -ne 0 ]
+  [[ $output == *"already exists in Applications"* ]]
+  [[ $output == *"not this app's current payload"* ]]
+  [ "$(cat "$APPS_DIR/Foo.AppImage")" = "not-the-payload" ]
+  [ ! -L "$APPS_DIR/Foo.AppImage" ]
+  [ -e "$HOME/Downloads/Foo.AppImage" ]
+  [ "$(sha256sum -- "$HOME/Downloads/Foo.AppImage" | awk 'NR==1 { print $1 }')" = "$before" ]
+  [ ! -e "$DESKTOP_DIR/Foo.desktop" ]
+  [ -z "$(find "$APPS_DIR" -name '.payload.staging.*' -print -quit)" ]
+}
+
+@test "install: a symlink appearing at the destination is not followed or replaced" {
+  make_appimage "$HOME/Downloads/Foo.AppImage" --name "Foo" --version "1.0"
+  local before dir
+  before=$(sha256sum -- "$HOME/Downloads/Foo.AppImage" | awk 'NR==1 { print $1 }')
+  dir=$(plant_on_publish_ln symlink)
+  run env PATH="$dir:$PATH" omarchy-appimage-install "$HOME/Downloads/Foo.AppImage"
+  [ "$status" -ne 0 ]
+  [[ $output == *"not this app's current payload"* ]]
+  [ -L "$APPS_DIR/Foo.AppImage" ]
+  [ "$(readlink "$APPS_DIR/Foo.AppImage")" = "$TESTROOT/sentinel" ]
+  [ "$(cat "$TESTROOT/sentinel")" = "sentinel" ]
+  [ -e "$HOME/Downloads/Foo.AppImage" ]
+  [ "$(sha256sum -- "$HOME/Downloads/Foo.AppImage" | awk 'NR==1 { print $1 }')" = "$before" ]
+  [ ! -e "$DESKTOP_DIR/Foo.desktop" ]
+  [ -z "$(find "$APPS_DIR" -name '.payload.staging.*' -print -quit)" ]
+}
+
+@test "install: a symlink already at the destination is left untouched" {
+  make_appimage "$HOME/Downloads/Foo.AppImage" --name "Foo" --version "1.0"
+  printf 'sentinel\n' >"$TESTROOT/sentinel"
+  ln -s "$TESTROOT/sentinel" "$APPS_DIR/Foo.AppImage"
+  local before
+  before=$(sha256sum -- "$HOME/Downloads/Foo.AppImage" | awk 'NR==1 { print $1 }')
+  run omarchy-appimage-install "$HOME/Downloads/Foo.AppImage"
+  [ "$status" -ne 0 ]
+  [[ $output == *"not this app's current payload"* ]]
+  [ -L "$APPS_DIR/Foo.AppImage" ]
+  [ "$(readlink "$APPS_DIR/Foo.AppImage")" = "$TESTROOT/sentinel" ]
+  [ "$(cat "$TESTROOT/sentinel")" = "sentinel" ]
+  [ -e "$HOME/Downloads/Foo.AppImage" ]
+  [ "$(sha256sum -- "$HOME/Downloads/Foo.AppImage" | awk 'NR==1 { print $1 }')" = "$before" ]
+  [ ! -e "$DESKTOP_DIR/Foo.desktop" ]
+  [ -z "$(find "$APPS_DIR" -name '.payload.staging.*' -print -quit)" ]
+}
+
+@test "install: two concurrent installs of the same basename cannot clobber a payload" {
+  mkdir -p "$TESTROOT/a" "$TESTROOT/b"
+  make_appimage "$TESTROOT/a/Foo.AppImage" --name "One" --version "1.0"
+  make_appimage "$TESTROOT/b/Foo.AppImage" --name "Two" --version "2.0"
+  local sum_a sum_b size_a size_b pid_a pid_b st_a st_b pub pub_size
+  sum_a=$(sha256sum -- "$TESTROOT/a/Foo.AppImage" | awk 'NR==1 { print $1 }')
+  sum_b=$(sha256sum -- "$TESTROOT/b/Foo.AppImage" | awk 'NR==1 { print $1 }')
+  size_a=$(stat -c '%s' -- "$TESTROOT/a/Foo.AppImage")
+  size_b=$(stat -c '%s' -- "$TESTROOT/b/Foo.AppImage")
+  [ "$sum_a" != "$sum_b" ]
+
+  /usr/bin/timeout 60 omarchy-appimage-install "$TESTROOT/a/Foo.AppImage" >"$TESTROOT/out-a" 2>&1 &
+  pid_a=$!
+  /usr/bin/timeout 60 omarchy-appimage-install "$TESTROOT/b/Foo.AppImage" >"$TESTROOT/out-b" 2>&1 &
+  pid_b=$!
+  st_a=0
+  st_b=0
+  wait "$pid_a" || st_a=$?
+  wait "$pid_b" || st_b=$?
+
+  [ -f "$APPS_DIR/Foo.AppImage" ]
+  [ ! -L "$APPS_DIR/Foo.AppImage" ]
+  pub=$(sha256sum -- "$APPS_DIR/Foo.AppImage" | awk 'NR==1 { print $1 }')
+  pub_size=$(stat -c '%s' -- "$APPS_DIR/Foo.AppImage")
+  [ -z "$(find "$APPS_DIR" -name '.payload.staging.*' -print -quit)" ]
+  [ "$(find "$APPS_DIR" -mindepth 1 -maxdepth 1 -printf '%f\n' | sort)" = "Foo.AppImage" ]
+
+  if [[ $pub == "$sum_a" && $st_a -eq 0 && $st_b -ne 0 ]]; then
+    [ "$pub_size" = "$size_a" ]
+    [ ! -e "$TESTROOT/a/Foo.AppImage" ]
+    [ -e "$TESTROOT/b/Foo.AppImage" ]
+    [ "$(stat -c '%s' -- "$TESTROOT/b/Foo.AppImage")" = "$size_b" ]
+    [ "$(sha256sum -- "$TESTROOT/b/Foo.AppImage" | awk 'NR==1 { print $1 }')" = "$sum_b" ]
+    [[ $(cat "$TESTROOT/out-a") == *"Moved"* ]]
+    [[ $(cat "$TESTROOT/out-b") == *"not this app's current payload"* ]]
+    [ -f "$DESKTOP_DIR/One.desktop" ]
+    [ ! -e "$DESKTOP_DIR/Two.desktop" ]
+    [ "$(desktop_key "$DESKTOP_DIR/One.desktop" X-AppImage-Version)" = "1.0" ]
+    [ "$(desktop_key "$DESKTOP_DIR/One.desktop" X-AppImage-Payload)" = "$APPS_DIR/Foo.AppImage" ]
+  elif [[ $pub == "$sum_b" && $st_b -eq 0 && $st_a -ne 0 ]]; then
+    [ "$pub_size" = "$size_b" ]
+    [ ! -e "$TESTROOT/b/Foo.AppImage" ]
+    [ -e "$TESTROOT/a/Foo.AppImage" ]
+    [ "$(stat -c '%s' -- "$TESTROOT/a/Foo.AppImage")" = "$size_a" ]
+    [ "$(sha256sum -- "$TESTROOT/a/Foo.AppImage" | awk 'NR==1 { print $1 }')" = "$sum_a" ]
+    [[ $(cat "$TESTROOT/out-b") == *"Moved"* ]]
+    [[ $(cat "$TESTROOT/out-a") == *"not this app's current payload"* ]]
+    [ -f "$DESKTOP_DIR/Two.desktop" ]
+    [ ! -e "$DESKTOP_DIR/One.desktop" ]
+    [ "$(desktop_key "$DESKTOP_DIR/Two.desktop" X-AppImage-Version)" = "2.0" ]
+    [ "$(desktop_key "$DESKTOP_DIR/Two.desktop" X-AppImage-Payload)" = "$APPS_DIR/Foo.AppImage" ]
+  else
+    echo "concurrent installs did not produce one intact winner and one refusal" >&2
+    echo "status a=$st_a b=$st_b pub=$pub" >&2
+    echo "---- a ----" >&2
+    cat "$TESTROOT/out-a" >&2
+    echo "---- b ----" >&2
+    cat "$TESTROOT/out-b" >&2
+    return 1
+  fi
+}
+
+@test "install: the install lock is private, kept, and not skipped by an environment variable" {
+  make_appimage "$HOME/Downloads/Foo.AppImage" --name "Foo"
+  run env OMARCHY_APPIMAGE_SKIP_LOCK=1 OMARCHY_APPIMAGE_NO_FLOCK=1 \
+    omarchy-appimage-install "$HOME/Downloads/Foo.AppImage"
+  [ "$status" -eq 0 ]
+  [ -x "$APPS_DIR/Foo.AppImage" ]
+  [ -f "$XDG_RUNTIME_DIR/omarchy-appimage-install.lock" ]
+  [ ! -L "$XDG_RUNTIME_DIR/omarchy-appimage-install.lock" ]
+  [ "$(stat -c '%a' -- "$XDG_RUNTIME_DIR/omarchy-appimage-install.lock")" = "600" ]
+  [ ! -e "$APPS_DIR/.install.lock" ]
+  [ ! -e /tmp/omarchy-appimage-install.lock ]
+}
+
+@test "install: a missing runtime dir locks inside Applications and not in /tmp" {
+  make_appimage "$HOME/Downloads/Foo.AppImage" --name "Foo"
+  run env XDG_RUNTIME_DIR=/no/such/omarchy-runtime omarchy-appimage-install "$HOME/Downloads/Foo.AppImage"
+  [ "$status" -eq 0 ]
+  [ -x "$APPS_DIR/Foo.AppImage" ]
+  [ ! -d /no/such/omarchy-runtime ]
+  [ ! -e /tmp/omarchy-appimage-install.lock ]
+  [ -f "$APPS_DIR/.install.lock" ]
+  [ ! -L "$APPS_DIR/.install.lock" ]
+  [ "$(stat -c '%a' -- "$APPS_DIR/.install.lock")" = "600" ]
+}
+
+@test "install: a symlink lock file is refused and not followed" {
+  make_appimage "$HOME/Downloads/Foo.AppImage" --name "Foo"
+  local before
+  before=$(sha256sum -- "$HOME/Downloads/Foo.AppImage" | awk 'NR==1 { print $1 }')
+  printf 'sentinel\n' >"$TESTROOT/lock-target"
+  ln -s "$TESTROOT/lock-target" "$XDG_RUNTIME_DIR/omarchy-appimage-install.lock"
+  run omarchy-appimage-install "$HOME/Downloads/Foo.AppImage"
+  [ "$status" -ne 0 ]
+  [[ $output == *"symlink"* ]]
+  [ -L "$XDG_RUNTIME_DIR/omarchy-appimage-install.lock" ]
+  [ "$(readlink "$XDG_RUNTIME_DIR/omarchy-appimage-install.lock")" = "$TESTROOT/lock-target" ]
+  [ "$(cat "$TESTROOT/lock-target")" = "sentinel" ]
+  [ -e "$HOME/Downloads/Foo.AppImage" ]
+  [ "$(sha256sum -- "$HOME/Downloads/Foo.AppImage" | awk 'NR==1 { print $1 }')" = "$before" ]
+  [ ! -e "$APPS_DIR/Foo.AppImage" ]
+  [ ! -e "$DESKTOP_DIR/Foo.desktop" ]
+}
+
+@test "install: --inspect does not take the install lock" {
+  make_appimage "$HOME/Downloads/Foo.AppImage" --name "Foo" --version "1.0"
+  run omarchy-appimage-install --inspect "$HOME/Downloads/Foo.AppImage"
+  [ "$status" -eq 0 ]
+  [ ! -e "$XDG_RUNTIME_DIR/omarchy-appimage-install.lock" ]
+  [ ! -e "$APPS_DIR/.install.lock" ]
+  [ ! -e /tmp/omarchy-appimage-install.lock ]
+  [ -e "$HOME/Downloads/Foo.AppImage" ]
+  [ ! -e "$DESKTOP_DIR/Foo.desktop" ]
 }

@@ -1,5 +1,5 @@
 import QtQuick
-import QtQuick.Effects
+import QtQuick.Shapes
 import Quickshell
 import qs.Commons
 import qs.Commons as Commons
@@ -92,6 +92,62 @@ BarWidget {
 
   Component.onDestruction: root.releaseAssociation()
 
+  // Inline, so a reload of this file picks the glyph up. The path is the cube
+  // only. BarIconContent scales boundingRect (the stroke included) to
+  // Style.bar.iconSize, and that rect leaves out the logo's empty margin.
+  component CubeGlyph: Shape {
+    id: glyph
+
+    property color color: Commons.Color.foreground
+
+    antialiasing: true
+    preferredRendererType: Shape.CurveRenderer
+
+    ShapePath {
+      fillColor: Qt.rgba(glyph.color.r, glyph.color.g, glyph.color.b, glyph.color.a * 0.35)
+      strokeColor: "transparent"
+      strokeWidth: 0
+      capStyle: ShapePath.RoundCap
+      joinStyle: ShapePath.RoundJoin
+      startX: 128
+      startY: 64
+      PathLine { x: 183.4; y: 96 }
+      PathLine { x: 128; y: 128 }
+      PathLine { x: 72.6; y: 96 }
+      PathLine { x: 128; y: 64 }
+    }
+
+    ShapePath {
+      fillColor: "transparent"
+      strokeColor: glyph.color
+      strokeWidth: 12
+      capStyle: ShapePath.RoundCap
+      joinStyle: ShapePath.RoundJoin
+      startX: 128
+      startY: 64
+      PathLine { x: 183.4; y: 96 }
+      PathLine { x: 183.4; y: 160 }
+      PathLine { x: 128; y: 192 }
+      PathLine { x: 72.6; y: 160 }
+      PathLine { x: 72.6; y: 96 }
+      PathLine { x: 128; y: 64 }
+    }
+
+    ShapePath {
+      fillColor: "transparent"
+      strokeColor: glyph.color
+      strokeWidth: 12
+      capStyle: ShapePath.RoundCap
+      joinStyle: ShapePath.RoundJoin
+      startX: 72.6
+      startY: 96
+      PathLine { x: 128; y: 128 }
+      PathLine { x: 183.4; y: 96 }
+      PathMove { x: 128; y: 128 }
+      PathLine { x: 128; y: 192 }
+    }
+  }
+
   function togglePanel() {
     var api = hostShell()
     if (api) {
@@ -125,33 +181,8 @@ BarWidget {
     useActiveColor: false
 
     iconComponent: Component {
-      Item {
-        Image {
-          id: glyph
-          anchors.centerIn: parent
-          width: Style.bar.iconCanvas
-          height: Style.bar.iconCanvas
-          source: Qt.resolvedUrl("assets/icon.svg")
-          sourceSize.width: Style.bar.iconCanvas
-          sourceSize.height: Style.bar.iconCanvas
-          visible: false
-          layer.enabled: true
-          fillMode: Image.PreserveAspectFit
-        }
-
-        // Paint the bar color through the icon's alpha. A default Omarchy
-        // install has QtQuick.Effects and does not have Qt5Compat.
-        Rectangle {
-          anchors.fill: glyph
-          color: root.dragHover ? Commons.Color.accent : root.foreground
-          layer.enabled: true
-          layer.effect: MultiEffect {
-            maskEnabled: true
-            maskSource: glyph
-            maskThresholdMin: 0.5
-            maskSpreadAtMin: 1.0
-          }
-        }
+      CubeGlyph {
+        color: root.dragHover ? Commons.Color.accent : (button.foreground || root.foreground)
       }
     }
 

@@ -5,6 +5,17 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.1.21 - 2026-12-05
+
+### Fixed
+
+- A concurrent install cannot overwrite a payload that appeared after the destination check. A free destination is published with a no-clobber link, and the destination check and publish share an install lock.
+
+### Changed
+
+- The bar and the panel header use the cube glyph in theme colors, with no tile.
+- Plugin version is 0.1.21.
+
 ## 0.1.20 - 2026-12-05
 
 ### Fixed

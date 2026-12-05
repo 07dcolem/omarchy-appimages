@@ -1,5 +1,6 @@
 import QtQuick
 import QtQuick.Controls
+import QtQuick.Shapes
 import Quickshell
 import Quickshell.Io
 import Quickshell.Wayland
@@ -835,6 +836,62 @@ Item {
     onTriggered: root.releaseDragGrab()
   }
 
+  // Same cube as the bar. Inline, so a reload of this file picks it up.
+  // boundingRect is the stroke, not the logo's empty margin. implicitWidth
+  // is boundingRect.right() and still includes that margin.
+  component CubeGlyph: Shape {
+    id: glyph
+
+    property color color: Commons.Color.foreground
+
+    antialiasing: true
+    preferredRendererType: Shape.CurveRenderer
+
+    ShapePath {
+      fillColor: Qt.rgba(glyph.color.r, glyph.color.g, glyph.color.b, glyph.color.a * 0.35)
+      strokeColor: "transparent"
+      strokeWidth: 0
+      capStyle: ShapePath.RoundCap
+      joinStyle: ShapePath.RoundJoin
+      startX: 128
+      startY: 64
+      PathLine { x: 183.4; y: 96 }
+      PathLine { x: 128; y: 128 }
+      PathLine { x: 72.6; y: 96 }
+      PathLine { x: 128; y: 64 }
+    }
+
+    ShapePath {
+      fillColor: "transparent"
+      strokeColor: glyph.color
+      strokeWidth: 12
+      capStyle: ShapePath.RoundCap
+      joinStyle: ShapePath.RoundJoin
+      startX: 128
+      startY: 64
+      PathLine { x: 183.4; y: 96 }
+      PathLine { x: 183.4; y: 160 }
+      PathLine { x: 128; y: 192 }
+      PathLine { x: 72.6; y: 160 }
+      PathLine { x: 72.6; y: 96 }
+      PathLine { x: 128; y: 64 }
+    }
+
+    ShapePath {
+      fillColor: "transparent"
+      strokeColor: glyph.color
+      strokeWidth: 12
+      capStyle: ShapePath.RoundCap
+      joinStyle: ShapePath.RoundJoin
+      startX: 72.6
+      startY: 96
+      PathLine { x: 128; y: 128 }
+      PathLine { x: 183.4; y: 96 }
+      PathMove { x: 128; y: 128 }
+      PathLine { x: 128; y: 192 }
+    }
+  }
+
   component TextButton: Rectangle {
     id: button
     property string label: ""
@@ -952,16 +1009,23 @@ Item {
             // then left off the card.
             implicitHeight: height
 
-            Image {
+            Item {
               id: headerIcon
               anchors.left: parent.left
               anchors.verticalCenter: parent.verticalCenter
               width: Style.space(18)
               height: Style.space(18)
-              source: Qt.resolvedUrl("assets/icon.svg")
-              sourceSize.width: width
-              sourceSize.height: height
-              fillMode: Image.PreserveAspectFit
+
+              CubeGlyph {
+                id: headerGlyph
+                color: Commons.Color.accent
+                // implicitWidth includes the origin margin, so fit the stroke bounds.
+                transformOrigin: Item.TopLeft
+                readonly property real ink: Math.max(boundingRect.width, boundingRect.height)
+                scale: ink > 0 ? headerIcon.width / ink : 0
+                x: (headerIcon.width - boundingRect.width * scale) / 2 - boundingRect.x * scale
+                y: (headerIcon.height - boundingRect.height * scale) / 2 - boundingRect.y * scale
+              }
             }
 
             Text {

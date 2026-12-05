@@ -22,6 +22,11 @@ harness_setup() {
   export XDG_CONFIG_HOME="$HOME/.config"
   export XDG_DATA_HOME="$HOME/.local/share"
   export XDG_STATE_HOME="$HOME/.local/state"
+  # Installs flock here. The real session directory would share the user's
+  # lock and would leave that file outside this throwaway home.
+  export XDG_RUNTIME_DIR="$TESTROOT/run"
+  mkdir -p "$XDG_RUNTIME_DIR"
+  chmod 700 "$XDG_RUNTIME_DIR"
   # A session value would hide /usr/share, and the association script trusts
   # XDG_DATA_DIRS when it is set. Keep the system mime dir visible.
   export XDG_DATA_DIRS="/usr/local/share:/usr/share"
