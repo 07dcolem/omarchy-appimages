@@ -1097,27 +1097,18 @@ publish_new_icon() {
   [[ -f $dest && ! -L $dest ]]
 }
 
-# Sets ICON_INSTALLED_PATH when this run creates the icon or replaces the
-# regular file this launcher already recorded. Anything else keeps the
-# existing file and leaves the path unset.
-install_bundle_icon() {
-  local dest="" decision=0 icon_parent="" id="" sha=""
-  ICON_INSTALLED_PATH=""
-  ICON_INSTALLED_SHA=""
-  [[ -n $ICON_SRC && -f $ICON_SRC && ! -L $ICON_SRC ]] || return 0
-  EXT=$(icon_extension "$ICON_SRC")
-  ICON_DIR=$(icon_install_dir "$ICON_SRC" "$EXT")
-  dest="$ICON_DIR/$ICON_VALUE.$EXT"
-  icon_parent=$(dirname -- "$ICON_DIR")
-  if [[ -L $ICON_BASE || -L $icon_parent || -L $ICON_DIR ]]; then
-    echo "Could not install the bundle's icon; falling back to a generic one." >&2
-    return 0
-  fi
+# Publish the bundle icon under $1. 0 when that icon is recorded, or when
+# this name must not be retried: the refusal is already printed, or the
+# recorded file is no longer the bytes this launcher wrote. 1 when an icon
+# this launcher did not record already uses the name, and nothing was printed.
+# A symlink is that second case: the call does not write through it.
+install_one_icon_name() {
+  local name=$1 dest="" decision=0 id="" sha=""
+  dest="$ICON_DIR/$name.$EXT"
   decision=0
-  icon_write_decision "$dest" "$OLD_ICON" "$ICON_VALUE" || decision=$?
+  icon_write_decision "$dest" "$OLD_ICON" "$name" || decision=$?
   if ((decision == 1)); then
-    echo "Kept the existing icon named $ICON_VALUE; using a generic one."
-    return 0
+    return 1
   fi
   if ((decision != 0)); then
     echo "Could not install the bundle's icon; falling back to a generic one." >&2
@@ -1132,9 +1123,10 @@ install_bundle_icon() {
     return 0
   fi
   if [[ -e $dest || -L $dest ]]; then
+    # Replace only the regular file this launcher recorded. Any other
+    # occupant, including a symlink, is left where it is.
     if [[ -z $OLD_ICON || $dest != "$OLD_ICON" || ! -f $dest || -L $dest ]]; then
-      echo "Kept the existing icon named $ICON_VALUE; using a generic one."
-      return 0
+      return 1
     fi
     # Only replace bytes that still match the checksum this launcher recorded.
     if ! file_matches_digest "$dest" "$OLD_ICON_SHA" "$CONTENT_ID_ICON_MAX" \
@@ -1147,20 +1139,51 @@ install_bundle_icon() {
     fi
   elif ! publish_new_icon "$ICON_SRC" "$dest"; then
     if [[ -e $dest || -L $dest ]]; then
-      echo "Kept the existing icon named $ICON_VALUE; using a generic one."
-    else
-      echo "Could not install the bundle's icon; falling back to a generic one." >&2
+      return 1
     fi
+    echo "Could not install the bundle's icon; falling back to a generic one." >&2
     return 0
   fi
   if [[ -f $dest && ! -L $dest ]]; then
     id=$(content_id "$dest" "$CONTENT_ID_ICON_MAX") || id=""
     read -r sha _ _ <<<"$id"
     if digest_is_sha256 "$sha"; then
+      ICON_VALUE=$name
       ICON_INSTALLED_PATH=$dest
       ICON_INSTALLED_SHA=$sha
       gtk-update-icon-cache "$ICON_BASE" &>/dev/null || true
     fi
+  fi
+  return 0
+}
+
+# Sets ICON_INSTALLED_PATH when this run creates the icon or replaces the
+# regular file this launcher already recorded. A same-name icon we did not
+# record is left alone. One alternate name, <slug>-appimage, is tried before
+# the generic icon. Anything else leaves the path unset.
+install_bundle_icon() {
+  local icon_parent="" status=0
+  ICON_INSTALLED_PATH=""
+  ICON_INSTALLED_SHA=""
+  [[ -n $ICON_SRC && -f $ICON_SRC && ! -L $ICON_SRC ]] || return 0
+  EXT=$(icon_extension "$ICON_SRC")
+  ICON_DIR=$(icon_install_dir "$ICON_SRC" "$EXT")
+  icon_parent=$(dirname -- "$ICON_DIR")
+  if [[ -L $ICON_BASE || -L $icon_parent || -L $ICON_DIR ]]; then
+    echo "Could not install the bundle's icon; falling back to a generic one." >&2
+    return 0
+  fi
+  status=0
+  install_one_icon_name "$ICON_VALUE" || status=$?
+  if ((status != 1)); then
+    return 0
+  fi
+  # The plain name belongs to an icon this launcher did not record. Try the
+  # one alternate name through the same checks, then the generic icon.
+  status=0
+  install_one_icon_name "${ICON_VALUE}-appimage" || status=$?
+  if ((status == 1)); then
+    echo "Kept the existing icon named $ICON_VALUE; using a generic one."
   fi
 }
 
@@ -2209,8 +2232,9 @@ fi
 
 # --- icon ---
 #
-# A fresh install leaves a same-name icon alone. A replace writes only onto
-# the regular file this launcher recorded, or into a name that does not exist.
+# A fresh install leaves a same-name icon alone and tries <slug>-appimage
+# once. A replace writes only onto the regular file this launcher recorded,
+# whichever of those names it uses, or into a name that does not exist.
 # The old recorded path is removed later, after the new launcher is in place.
 
 ICON_VALUE=$(safe_icon_name "$APP_NAME")

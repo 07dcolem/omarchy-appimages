@@ -2103,18 +2103,32 @@ EOF
 }
 
 @test "install: a fresh install does not overwrite an existing icon of that name" {
+  local mode sum icon sha
   printf 'kept-icon\n' >"$ICONS_DIR/foo.png"
   chmod 644 "$ICONS_DIR/foo.png"
+  mode=$(stat -c '%a' -- "$ICONS_DIR/foo.png")
+  sum=$(sha256sum -- "$ICONS_DIR/foo.png" | awk 'NR==1 { print $1 }')
   make_appimage "$HOME/Downloads/Foo.AppImage" --name "Foo"
   run omarchy-appimage-install "$HOME/Downloads/Foo.AppImage"
   [ "$status" -eq 0 ]
   [ "$(cat "$ICONS_DIR/foo.png")" = "kept-icon" ]
-  [[ $output == *"Kept the existing icon named foo; using a generic one."* ]]
-  [ "$(desktop_key "$DESKTOP_DIR/Foo.desktop" Icon)" = "application-x-executable" ]
+  [ "$(stat -c '%a' -- "$ICONS_DIR/foo.png")" = "$mode" ]
+  [ "$(sha256sum -- "$ICONS_DIR/foo.png" | awk 'NR==1 { print $1 }')" = "$sum" ]
+  # The plain name is taken by an icon we did not record, so the bundle icon
+  # is published once, under the alternate name.
+  icon="$ICONS_DIR/foo-appimage.png"
+  [ -f "$icon" ]
+  [ ! -L "$icon" ]
+  [ "$(desktop_key "$DESKTOP_DIR/Foo.desktop" Icon)" = "foo-appimage" ]
+  [ "$(desktop_key "$DESKTOP_DIR/Foo.desktop" X-AppImage-Icon)" = "$icon" ]
+  sha=$(desktop_key "$DESKTOP_DIR/Foo.desktop" X-AppImage-Icon-SHA256)
+  [[ $sha =~ ^[0-9a-f]{64}$ ]]
+  [ "$(sha256sum -- "$icon" | awk 'NR==1 { print $1 }')" = "$sha" ]
+  [[ $output != *"using a generic one."* ]]
 }
 
 @test "install: a fresh install does not write through an icon symlink" {
-  local target
+  local target icon sha
   target="$TESTROOT/icon-target"
   printf 'sentinel-icon\n' >"$target"
   ln -s "$target" "$ICONS_DIR/foo.png"
@@ -2124,12 +2138,19 @@ EOF
   [ -L "$ICONS_DIR/foo.png" ]
   [ "$(readlink "$ICONS_DIR/foo.png")" = "$target" ]
   [ "$(cat "$target")" = "sentinel-icon" ]
-  [[ $output == *"Kept the existing icon named foo; using a generic one."* ]]
-  [ "$(desktop_key "$DESKTOP_DIR/Foo.desktop" Icon)" = "application-x-executable" ]
+  icon="$ICONS_DIR/foo-appimage.png"
+  [ -f "$icon" ]
+  [ ! -L "$icon" ]
+  [ "$(desktop_key "$DESKTOP_DIR/Foo.desktop" Icon)" = "foo-appimage" ]
+  [ "$(desktop_key "$DESKTOP_DIR/Foo.desktop" X-AppImage-Icon)" = "$icon" ]
+  sha=$(desktop_key "$DESKTOP_DIR/Foo.desktop" X-AppImage-Icon-SHA256)
+  [[ $sha =~ ^[0-9a-f]{64}$ ]]
+  [ "$(sha256sum -- "$icon" | awk 'NR==1 { print $1 }')" = "$sha" ]
+  [[ $output != *"using a generic one."* ]]
 }
 
 @test "install: replacing our launcher does not write through an icon symlink" {
-  local target mode
+  local target mode icon sha
   target="$TESTROOT/icon-target"
   printf 'sentinel-icon\n' >"$target"
   chmod 600 "$target"
@@ -2144,14 +2165,19 @@ EOF
   [ "$(cat "$target")" = "sentinel-icon" ]
   [ "$(stat -c '%a' -- "$target")" = "$mode" ]
   # The recorded path is a symlink now, so replace neither writes through it
-  # nor unlinks it.
+  # nor unlinks it. The new icon uses the alternate name.
   [ -L "$ICONS_DIR/foo.png" ]
   [ "$(readlink "$ICONS_DIR/foo.png")" = "$target" ]
-  [ "$(desktop_key "$DESKTOP_DIR/Foo.desktop" Icon)" = "application-x-executable" ]
-  [ -z "$(desktop_key "$DESKTOP_DIR/Foo.desktop" X-AppImage-Icon)" ]
-  [ -z "$(desktop_key "$DESKTOP_DIR/Foo.desktop" X-AppImage-Icon-SHA256)" ]
-  [[ $output == *"Kept the existing icon named foo; using a generic one."* ]]
+  icon="$ICONS_DIR/foo-appimage.png"
+  [ -f "$icon" ]
+  [ ! -L "$icon" ]
+  [ "$(desktop_key "$DESKTOP_DIR/Foo.desktop" Icon)" = "foo-appimage" ]
+  [ "$(desktop_key "$DESKTOP_DIR/Foo.desktop" X-AppImage-Icon)" = "$icon" ]
+  sha=$(desktop_key "$DESKTOP_DIR/Foo.desktop" X-AppImage-Icon-SHA256)
+  [[ $sha =~ ^[0-9a-f]{64}$ ]]
+  [ "$(sha256sum -- "$icon" | awk 'NR==1 { print $1 }')" = "$sha" ]
   [[ $output == *"Left the icon in place: it is outside the icon directory"* ]]
+  [[ $output != *"using a generic one."* ]]
 }
 
 @test "install: chmod of a symlink payload does not change the target mode" {
@@ -2320,7 +2346,7 @@ restore_launcher_modes() {
 }
 
 @test "install: a pre-existing icon survives replace and remove" {
-  local mode sum
+  local mode sum icon sha
   printf 'kept-icon\n' >"$ICONS_DIR/foo.png"
   chmod 640 "$ICONS_DIR/foo.png"
   mode=$(stat -c '%a' -- "$ICONS_DIR/foo.png")
@@ -2328,29 +2354,173 @@ restore_launcher_modes() {
   make_appimage "$HOME/Downloads/Foo.AppImage" --name "Foo" --version "1.0"
   run omarchy-appimage-install "$HOME/Downloads/Foo.AppImage"
   [ "$status" -eq 0 ]
-  [ "$(desktop_key "$DESKTOP_DIR/Foo.desktop" Icon)" = "application-x-executable" ]
-  [ -z "$(desktop_key "$DESKTOP_DIR/Foo.desktop" X-AppImage-Icon)" ]
-  [ -z "$(desktop_key "$DESKTOP_DIR/Foo.desktop" X-AppImage-Icon-SHA256)" ]
+  icon="$ICONS_DIR/foo-appimage.png"
+  [ -f "$icon" ]
+  [ ! -L "$icon" ]
+  [ "$(desktop_key "$DESKTOP_DIR/Foo.desktop" Icon)" = "foo-appimage" ]
+  [ "$(desktop_key "$DESKTOP_DIR/Foo.desktop" X-AppImage-Icon)" = "$icon" ]
+  sha=$(desktop_key "$DESKTOP_DIR/Foo.desktop" X-AppImage-Icon-SHA256)
+  [[ $sha =~ ^[0-9a-f]{64}$ ]]
+  [ "$(sha256sum -- "$icon" | awk 'NR==1 { print $1 }')" = "$sha" ]
   [ "$(stat -c '%a' -- "$ICONS_DIR/foo.png")" = "$mode" ]
   [ "$(sha256sum -- "$ICONS_DIR/foo.png" | awk 'NR==1 { print $1 }')" = "$sum" ]
+  [ "$(cat "$ICONS_DIR/foo.png")" = "kept-icon" ]
 
   make_appimage "$HOME/Downloads/Foo.AppImage" --name "Foo" --version "2.0"
   run omarchy-appimage-install --replace "$HOME/Downloads/Foo.AppImage"
   [ "$status" -eq 0 ]
   [ "$(desktop_key "$DESKTOP_DIR/Foo.desktop" X-AppImage-Version)" = "2.0" ]
-  [ -z "$(desktop_key "$DESKTOP_DIR/Foo.desktop" X-AppImage-Icon)" ]
-  [ -z "$(desktop_key "$DESKTOP_DIR/Foo.desktop" X-AppImage-Icon-SHA256)" ]
-  [ "$(desktop_key "$DESKTOP_DIR/Foo.desktop" Icon)" = "application-x-executable" ]
+  [ "$(desktop_key "$DESKTOP_DIR/Foo.desktop" Icon)" = "foo-appimage" ]
+  [ "$(desktop_key "$DESKTOP_DIR/Foo.desktop" X-AppImage-Icon)" = "$icon" ]
+  sha=$(desktop_key "$DESKTOP_DIR/Foo.desktop" X-AppImage-Icon-SHA256)
+  [[ $sha =~ ^[0-9a-f]{64}$ ]]
+  [ "$(sha256sum -- "$icon" | awk 'NR==1 { print $1 }')" = "$sha" ]
   [ "$(stat -c '%a' -- "$ICONS_DIR/foo.png")" = "$mode" ]
   [ "$(sha256sum -- "$ICONS_DIR/foo.png" | awk 'NR==1 { print $1 }')" = "$sum" ]
-  [[ $output == *"Left the icon in place: this launcher has no recorded icon."* ]]
+  [[ $output != *"this launcher has no recorded icon."* ]]
 
   run omarchy-appimage-remove "Foo"
   [ "$status" -eq 0 ]
   [ ! -e "$DESKTOP_DIR/Foo.desktop" ]
+  [ ! -e "$icon" ]
   [ "$(stat -c '%a' -- "$ICONS_DIR/foo.png")" = "$mode" ]
   [ "$(sha256sum -- "$ICONS_DIR/foo.png" | awk 'NR==1 { print $1 }')" = "$sum" ]
-  [[ $output == *"Left the icon in place: this launcher has no recorded icon."* ]]
+  [ "$(cat "$ICONS_DIR/foo.png")" = "kept-icon" ]
+  [[ $output != *"this launcher has no recorded icon."* ]]
+}
+
+@test "install: unlist then relist keeps a real icon when the plain name is taken" {
+  local mode sum icon sha
+  printf 'kept-icon\n' >"$ICONS_DIR/foo.png"
+  chmod 644 "$ICONS_DIR/foo.png"
+  mode=$(stat -c '%a' -- "$ICONS_DIR/foo.png")
+  sum=$(sha256sum -- "$ICONS_DIR/foo.png" | awk 'NR==1 { print $1 }')
+  make_appimage "$HOME/Downloads/Foo.AppImage" --name "Foo" --version "1.0"
+  run omarchy-appimage-install "$HOME/Downloads/Foo.AppImage"
+  [ "$status" -eq 0 ]
+  icon="$ICONS_DIR/foo-appimage.png"
+  [ -f "$icon" ]
+  [ "$(desktop_key "$DESKTOP_DIR/Foo.desktop" Icon)" = "foo-appimage" ]
+
+  run omarchy-appimage-remove --keep-file Foo
+  [ "$status" -eq 0 ]
+  [ -e "$APPS_DIR/Foo.AppImage" ]
+  [ ! -e "$DESKTOP_DIR/Foo.desktop" ]
+  [ ! -e "$icon" ]
+  [ "$(stat -c '%a' -- "$ICONS_DIR/foo.png")" = "$mode" ]
+  [ "$(sha256sum -- "$ICONS_DIR/foo.png" | awk 'NR==1 { print $1 }')" = "$sum" ]
+
+  run omarchy-appimage-install "$APPS_DIR/Foo.AppImage"
+  [ "$status" -eq 0 ]
+  [[ $output == *"Already in place"* ]]
+  [ -f "$icon" ]
+  [ ! -L "$icon" ]
+  [ "$(desktop_key "$DESKTOP_DIR/Foo.desktop" Icon)" = "foo-appimage" ]
+  [ "$(desktop_key "$DESKTOP_DIR/Foo.desktop" X-AppImage-Icon)" = "$icon" ]
+  sha=$(desktop_key "$DESKTOP_DIR/Foo.desktop" X-AppImage-Icon-SHA256)
+  [[ $sha =~ ^[0-9a-f]{64}$ ]]
+  [ "$(sha256sum -- "$icon" | awk 'NR==1 { print $1 }')" = "$sha" ]
+  [ "$(cat "$ICONS_DIR/foo.png")" = "kept-icon" ]
+  [ "$(stat -c '%a' -- "$ICONS_DIR/foo.png")" = "$mode" ]
+  [ "$(sha256sum -- "$ICONS_DIR/foo.png" | awk 'NR==1 { print $1 }')" = "$sum" ]
+}
+
+@test "install: unlist then relist restores the plain icon when the name is free" {
+  local icon sha
+  make_appimage "$HOME/Downloads/Foo.AppImage" --name "Foo" --version "1.0"
+  run omarchy-appimage-install "$HOME/Downloads/Foo.AppImage"
+  [ "$status" -eq 0 ]
+  icon="$ICONS_DIR/foo.png"
+  [ -f "$icon" ]
+  [ ! -e "$ICONS_DIR/foo-appimage.png" ]
+  [ "$(desktop_key "$DESKTOP_DIR/Foo.desktop" Icon)" = "foo" ]
+  [ "$(desktop_key "$DESKTOP_DIR/Foo.desktop" X-AppImage-Icon)" = "$icon" ]
+
+  run omarchy-appimage-remove --keep-file Foo
+  [ "$status" -eq 0 ]
+  [ -e "$APPS_DIR/Foo.AppImage" ]
+  [ ! -e "$DESKTOP_DIR/Foo.desktop" ]
+  [ ! -e "$icon" ]
+  [ ! -e "$ICONS_DIR/foo-appimage.png" ]
+
+  run omarchy-appimage-install "$APPS_DIR/Foo.AppImage"
+  [ "$status" -eq 0 ]
+  [[ $output == *"Already in place"* ]]
+  [ -f "$icon" ]
+  [ ! -L "$icon" ]
+  [ ! -e "$ICONS_DIR/foo-appimage.png" ]
+  [ "$(desktop_key "$DESKTOP_DIR/Foo.desktop" Icon)" = "foo" ]
+  [ "$(desktop_key "$DESKTOP_DIR/Foo.desktop" X-AppImage-Icon)" = "$icon" ]
+  sha=$(desktop_key "$DESKTOP_DIR/Foo.desktop" X-AppImage-Icon-SHA256)
+  [[ $sha =~ ^[0-9a-f]{64}$ ]]
+  [ "$(sha256sum -- "$icon" | awk 'NR==1 { print $1 }')" = "$sha" ]
+}
+
+@test "install: both the plain name and the appimage name taken uses a generic icon" {
+  local plain_mode plain_sum alt_mode alt_sum
+  printf 'kept-plain\n' >"$ICONS_DIR/foo.png"
+  chmod 644 "$ICONS_DIR/foo.png"
+  printf 'kept-fallback\n' >"$ICONS_DIR/foo-appimage.png"
+  chmod 640 "$ICONS_DIR/foo-appimage.png"
+  plain_mode=$(stat -c '%a' -- "$ICONS_DIR/foo.png")
+  plain_sum=$(sha256sum -- "$ICONS_DIR/foo.png" | awk 'NR==1 { print $1 }')
+  alt_mode=$(stat -c '%a' -- "$ICONS_DIR/foo-appimage.png")
+  alt_sum=$(sha256sum -- "$ICONS_DIR/foo-appimage.png" | awk 'NR==1 { print $1 }')
+  make_appimage "$HOME/Downloads/Foo.AppImage" --name "Foo"
+  run omarchy-appimage-install "$HOME/Downloads/Foo.AppImage"
+  [ "$status" -eq 0 ]
+  [[ $output == *"Kept the existing icon named foo; using a generic one."* ]]
+  [ "$(desktop_key "$DESKTOP_DIR/Foo.desktop" Icon)" = "application-x-executable" ]
+  [ -z "$(desktop_key "$DESKTOP_DIR/Foo.desktop" X-AppImage-Icon)" ]
+  [ -z "$(desktop_key "$DESKTOP_DIR/Foo.desktop" X-AppImage-Icon-SHA256)" ]
+  [ "$(cat "$ICONS_DIR/foo.png")" = "kept-plain" ]
+  [ "$(stat -c '%a' -- "$ICONS_DIR/foo.png")" = "$plain_mode" ]
+  [ "$(sha256sum -- "$ICONS_DIR/foo.png" | awk 'NR==1 { print $1 }')" = "$plain_sum" ]
+  [ "$(cat "$ICONS_DIR/foo-appimage.png")" = "kept-fallback" ]
+  [ "$(stat -c '%a' -- "$ICONS_DIR/foo-appimage.png")" = "$alt_mode" ]
+  [ "$(sha256sum -- "$ICONS_DIR/foo-appimage.png" | awk 'NR==1 { print $1 }')" = "$alt_sum" ]
+  [ -z "$(find "$ICON_BASE" -type f ! -name 'foo.png' ! -name 'foo-appimage.png' -print -quit)" ]
+}
+
+@test "install: replace updates a recorded appimage icon in place and remove deletes only it" {
+  local mode sum before after icon sha
+  printf 'kept-icon\n' >"$ICONS_DIR/foo.png"
+  chmod 640 "$ICONS_DIR/foo.png"
+  mode=$(stat -c '%a' -- "$ICONS_DIR/foo.png")
+  sum=$(sha256sum -- "$ICONS_DIR/foo.png" | awk 'NR==1 { print $1 }')
+  make_appimage "$HOME/Downloads/Foo.AppImage" --name "Foo" --version "1.0"
+  omarchy-appimage-install "$HOME/Downloads/Foo.AppImage" >/dev/null
+  icon="$ICONS_DIR/foo-appimage.png"
+  [ -f "$icon" ]
+  [ "$(desktop_key "$DESKTOP_DIR/Foo.desktop" Icon)" = "foo-appimage" ]
+  [ "$(desktop_key "$DESKTOP_DIR/Foo.desktop" X-AppImage-Icon)" = "$icon" ]
+  before=$(sha256sum -- "$icon" | awk 'NR==1 { print $1 }')
+  [ "$(desktop_key "$DESKTOP_DIR/Foo.desktop" X-AppImage-Icon-SHA256)" = "$before" ]
+
+  make_appimage "$HOME/Downloads/Foo.AppImage" --name "Foo" --version "2.0" --icon-1024
+  run omarchy-appimage-install --replace "$HOME/Downloads/Foo.AppImage"
+  [ "$status" -eq 0 ]
+  [ "$(desktop_key "$DESKTOP_DIR/Foo.desktop" X-AppImage-Version)" = "2.0" ]
+  [ -f "$icon" ]
+  [ ! -L "$icon" ]
+  after=$(sha256sum -- "$icon" | awk 'NR==1 { print $1 }')
+  [ "$after" != "$before" ]
+  [ "$(desktop_key "$DESKTOP_DIR/Foo.desktop" Icon)" = "foo-appimage" ]
+  [ "$(desktop_key "$DESKTOP_DIR/Foo.desktop" X-AppImage-Icon)" = "$icon" ]
+  sha=$(desktop_key "$DESKTOP_DIR/Foo.desktop" X-AppImage-Icon-SHA256)
+  [[ $sha =~ ^[0-9a-f]{64}$ ]]
+  [ "$sha" = "$after" ]
+  [ "$(cat "$ICONS_DIR/foo.png")" = "kept-icon" ]
+  [ "$(stat -c '%a' -- "$ICONS_DIR/foo.png")" = "$mode" ]
+  [ "$(sha256sum -- "$ICONS_DIR/foo.png" | awk 'NR==1 { print $1 }')" = "$sum" ]
+
+  run omarchy-appimage-remove "Foo"
+  [ "$status" -eq 0 ]
+  [ ! -e "$DESKTOP_DIR/Foo.desktop" ]
+  [ ! -e "$icon" ]
+  [ "$(cat "$ICONS_DIR/foo.png")" = "kept-icon" ]
+  [ "$(stat -c '%a' -- "$ICONS_DIR/foo.png")" = "$mode" ]
+  [ "$(sha256sum -- "$ICONS_DIR/foo.png" | awk 'NR==1 { print $1 }')" = "$sum" ]
 }
 
 @test "install: --replace rewrites the recorded icon in place" {
@@ -2415,7 +2585,7 @@ restore_launcher_modes() {
 }
 
 @test "install: --replace does not delete a recorded icon outside the icon directory" {
-  local outside mode sum kept_mode kept_sum
+  local outside mode sum kept_mode kept_sum icon sha
   make_appimage "$HOME/Downloads/Foo.AppImage" --name "Foo" --version "1.0"
   omarchy-appimage-install "$HOME/Downloads/Foo.AppImage" >/dev/null
   outside="$TESTROOT/outside.png"
@@ -2434,9 +2604,16 @@ restore_launcher_modes() {
   [ "$(cat "$outside")" = "outside-bytes" ]
   [ "$(stat -c '%a' -- "$ICONS_DIR/foo.png")" = "$kept_mode" ]
   [ "$(sha256sum -- "$ICONS_DIR/foo.png" | awk 'NR==1 { print $1 }')" = "$kept_sum" ]
-  [ "$(desktop_key "$DESKTOP_DIR/Foo.desktop" Icon)" = "application-x-executable" ]
-  [ -z "$(desktop_key "$DESKTOP_DIR/Foo.desktop" X-AppImage-Icon)" ]
-  [ -z "$(desktop_key "$DESKTOP_DIR/Foo.desktop" X-AppImage-Icon-SHA256)" ]
+  # The recorded path is outside the icon directory, so the plain name is an
+  # icon this launcher did not record. The new icon uses the alternate name.
+  icon="$ICONS_DIR/foo-appimage.png"
+  [ -f "$icon" ]
+  [ ! -L "$icon" ]
+  [ "$(desktop_key "$DESKTOP_DIR/Foo.desktop" Icon)" = "foo-appimage" ]
+  [ "$(desktop_key "$DESKTOP_DIR/Foo.desktop" X-AppImage-Icon)" = "$icon" ]
+  sha=$(desktop_key "$DESKTOP_DIR/Foo.desktop" X-AppImage-Icon-SHA256)
+  [[ $sha =~ ^[0-9a-f]{64}$ ]]
+  [ "$(sha256sum -- "$icon" | awk 'NR==1 { print $1 }')" = "$sha" ]
   [[ $output == *"Left the icon in place: it is outside the icon directory"* ]]
 }
 
@@ -2457,6 +2634,8 @@ restore_launcher_modes() {
   [ "$(stat -c '%a' -- "$icon")" = "$mode" ]
   [ "$(sha256sum -- "$icon" | awk 'NR==1 { print $1 }')" = "$sum" ]
   [ "$(cat "$icon")" = "user-replaced-icon" ]
+  [ ! -e "$ICONS_DIR/foo-appimage.png" ]
+  [ "$(desktop_key "$DESKTOP_DIR/Foo.desktop" Icon)" = "application-x-executable" ]
   [[ $output == *"Left the icon in place: it changed since install."* ]]
 }
 
@@ -2475,6 +2654,7 @@ restore_launcher_modes() {
   [ "$status" -eq 0 ]
   [ "$(stat -c '%a' -- "$icon")" = "$mode" ]
   [ "$(sha256sum -- "$icon" | awk 'NR==1 { print $1 }')" = "$sum" ]
+  [ ! -e "$ICONS_DIR/foo-appimage.png" ]
   [[ $output == *"Left the icon in place: this launcher has no recorded checksum."* ]]
 }
 
@@ -2491,6 +2671,7 @@ restore_launcher_modes() {
   [ "$status" -eq 0 ]
   [ "$(stat -c '%a' -- "$icon")" = "$mode" ]
   [ "$(sha256sum -- "$icon" | awk 'NR==1 { print $1 }')" = "$sum" ]
+  [ ! -e "$ICONS_DIR/foo-appimage.png" ]
   [[ $output == *"Left the icon in place: this launcher has no recorded checksum."* ]]
 }
 
