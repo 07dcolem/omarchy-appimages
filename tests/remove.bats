@@ -109,6 +109,223 @@ EOF
   [[ $output == *'"name":"Foo"'* ]]
 }
 
+@test "remove: --drop-duplicates hides our shortcut when a foreign Exec is a symlink to the payload" {
+  local link mode sum own
+  install_fixture Foo.AppImage "Foo"
+  mkdir -p "$HOME/.local/share/foo-app"
+  link="$HOME/.local/share/foo-app/appimage"
+  ln -s "$APPS_DIR/Foo.AppImage" "$link"
+  printf '%s\n' '[Desktop Entry]' 'Type=Application' 'Name=Foo' \
+    "Exec=$link %U" >"$DESKTOP_DIR/foo-own.desktop"
+  own=$(cat "$DESKTOP_DIR/foo-own.desktop")
+  mode=$(stat -c '%a' -- "$APPS_DIR/Foo.AppImage")
+  sum=$(sha256sum -- "$APPS_DIR/Foo.AppImage" | awk 'NR==1 { print $1 }')
+  run omarchy-appimage-remove --drop-duplicates
+  [ "$status" -eq 0 ]
+  [[ $output == *"Hid the shortcut for Foo. It stays in this list."* ]]
+  [ -f "$DESKTOP_DIR/Foo.desktop" ]
+  [ ! -L "$DESKTOP_DIR/Foo.desktop" ]
+  grep -qx 'NoDisplay=true' "$DESKTOP_DIR/Foo.desktop"
+  grep -qx 'X-AppImage-Suppressed=duplicate' "$DESKTOP_DIR/Foo.desktop"
+  [ "$(cat "$DESKTOP_DIR/foo-own.desktop")" = "$own" ]
+  [ -L "$link" ]
+  [ "$(readlink "$link")" = "$APPS_DIR/Foo.AppImage" ]
+  [ -f "$APPS_DIR/Foo.AppImage" ]
+  [ ! -L "$APPS_DIR/Foo.AppImage" ]
+  [ "$(stat -c '%a' -- "$APPS_DIR/Foo.AppImage")" = "$mode" ]
+  [ "$(sha256sum -- "$APPS_DIR/Foo.AppImage" | awk 'NR==1 { print $1 }')" = "$sum" ]
+  [ -n "$(find "$ICON_BASE" -type f -name 'foo.*')" ]
+  run omarchy-appimage-list
+  [ "$status" -eq 0 ]
+  [[ $output == *'"name":"Foo"'* ]]
+  run omarchy-appimage-remove --drop-duplicates
+  [ "$status" -eq 0 ]
+  [ -z "$output" ]
+  grep -qx 'NoDisplay=true' "$DESKTOP_DIR/Foo.desktop"
+}
+
+@test "remove: --drop-duplicates hides our shortcut when a foreign TryExec is a symlink to the payload" {
+  local link own
+  install_fixture Foo.AppImage "Foo"
+  mkdir -p "$HOME/.local/share/foo-app"
+  link="$HOME/.local/share/foo-app/appimage"
+  ln -s "$APPS_DIR/Foo.AppImage" "$link"
+  printf '%s\n' '[Desktop Entry]' 'Type=Application' 'Name=Foo' \
+    'Exec=true' "TryExec=$link" >"$DESKTOP_DIR/foo-own.desktop"
+  own=$(cat "$DESKTOP_DIR/foo-own.desktop")
+  run omarchy-appimage-remove --drop-duplicates
+  [ "$status" -eq 0 ]
+  [[ $output == *"Hid the shortcut for Foo. It stays in this list."* ]]
+  grep -qx 'NoDisplay=true' "$DESKTOP_DIR/Foo.desktop"
+  grep -qx 'X-AppImage-Suppressed=duplicate' "$DESKTOP_DIR/Foo.desktop"
+  [ "$(cat "$DESKTOP_DIR/foo-own.desktop")" = "$own" ]
+  [ -L "$link" ]
+  [ -e "$APPS_DIR/Foo.AppImage" ]
+  [ -n "$(find "$ICON_BASE" -type f -name 'foo.*')" ]
+  run omarchy-appimage-list
+  [[ $output == *'"name":"Foo"'* ]]
+}
+
+@test "remove: --drop-duplicates matches a quoted symlink path and does not run an Exec line" {
+  local link own
+  install_fixture "My App.AppImage" "My App"
+  mkdir -p "$HOME/.local/share/foo app"
+  link="$HOME/.local/share/foo app/appimage"
+  ln -s "$APPS_DIR/My App.AppImage" "$link"
+  printf '%s\n' '[Desktop Entry]' 'Type=Application' "Exec=\"$link\" %U" >"$DESKTOP_DIR/own.desktop"
+  printf '%s\n' '[Desktop Entry]' 'Type=Application' 'Exec=$(touch '"$HOME"'/pwned)' >"$DESKTOP_DIR/trap.desktop"
+  own=$(cat "$DESKTOP_DIR/own.desktop")
+  run omarchy-appimage-remove --drop-duplicates
+  [ "$status" -eq 0 ]
+  [[ $output == *"Hid the shortcut for My App. It stays in this list."* ]]
+  grep -qx 'NoDisplay=true' "$DESKTOP_DIR/My App.desktop"
+  grep -qx 'X-AppImage-Suppressed=duplicate' "$DESKTOP_DIR/My App.desktop"
+  [ "$(cat "$DESKTOP_DIR/own.desktop")" = "$own" ]
+  [ -e "$APPS_DIR/My App.AppImage" ]
+  [ -e "$DESKTOP_DIR/trap.desktop" ]
+  [ ! -e "$HOME/pwned" ]
+  run omarchy-appimage-list
+  [[ $output == *'"name":"My App"'* ]]
+}
+
+@test "remove: --drop-duplicates treats a ~/ and a \$HOME symlink Exec as the same payload" {
+  local link
+  install_fixture Foo.AppImage "Foo"
+  mkdir -p "$HOME/.local/share/foo-app"
+  link="$HOME/.local/share/foo-app/appimage"
+  ln -s "$APPS_DIR/Foo.AppImage" "$link"
+  printf '%s\n' '[Desktop Entry]' 'Type=Application' 'Name=Foo' \
+    'Exec=~/.local/share/foo-app/appimage %U' >"$DESKTOP_DIR/foo-own.desktop"
+  printf '%s\n' '[Desktop Entry]' 'Type=Application' \
+    'Exec=$HOME/$(touch '"$HOME"'/pwned)' >"$DESKTOP_DIR/trap.desktop"
+  run omarchy-appimage-remove --drop-duplicates
+  [ "$status" -eq 0 ]
+  [[ $output == *"Hid the shortcut for Foo. It stays in this list."* ]]
+  grep -qx 'NoDisplay=true' "$DESKTOP_DIR/Foo.desktop"
+  [ ! -e "$HOME/pwned" ]
+  rm -f "$DESKTOP_DIR/foo-own.desktop"
+  run omarchy-appimage-remove --drop-duplicates
+  [ "$status" -eq 0 ]
+  [[ $output == *"Restored the shortcut for Foo."* ]]
+  ! grep -q '^NoDisplay=' "$DESKTOP_DIR/Foo.desktop"
+  printf '%s\n' '[Desktop Entry]' 'Type=Application' 'Name=Foo' \
+    'Exec=$HOME/.local/share/foo-app/appimage %U' >"$DESKTOP_DIR/foo-own.desktop"
+  run omarchy-appimage-remove --drop-duplicates
+  [ "$status" -eq 0 ]
+  [[ $output == *"Hid the shortcut for Foo. It stays in this list."* ]]
+  grep -qx 'NoDisplay=true' "$DESKTOP_DIR/Foo.desktop"
+  grep -qx 'X-AppImage-Suppressed=duplicate' "$DESKTOP_DIR/Foo.desktop"
+  [ ! -e "$HOME/pwned" ]
+  [ -L "$link" ]
+  [ "$(readlink "$link")" = "$APPS_DIR/Foo.AppImage" ]
+  [ -e "$APPS_DIR/Foo.AppImage" ]
+}
+
+@test "remove: --drop-duplicates does not hide our shortcut when the symlink names a different file" {
+  local link own
+  install_fixture Foo.AppImage "Foo"
+  mkdir -p "$HOME/.local/share/foo-app"
+  link="$HOME/.local/share/foo-app/appimage"
+  printf 'other\n' >"$HOME/.local/share/foo-app/other"
+  ln -s "$HOME/.local/share/foo-app/other" "$link"
+  printf '%s\n' '[Desktop Entry]' 'Type=Application' 'Name=Other' \
+    "Exec=$link %U" >"$DESKTOP_DIR/foo-own.desktop"
+  own=$(cat "$DESKTOP_DIR/foo-own.desktop")
+  run omarchy-appimage-remove --drop-duplicates
+  [ "$status" -eq 0 ]
+  [ -z "$output" ]
+  ! grep -q '^NoDisplay=' "$DESKTOP_DIR/Foo.desktop"
+  ! grep -q '^X-AppImage-Suppressed=' "$DESKTOP_DIR/Foo.desktop"
+  [ "$(cat "$DESKTOP_DIR/foo-own.desktop")" = "$own" ]
+  [ "$(readlink "$link")" = "$HOME/.local/share/foo-app/other" ]
+  [ "$(cat "$HOME/.local/share/foo-app/other")" = "other" ]
+  [ -e "$APPS_DIR/Foo.AppImage" ]
+}
+
+@test "remove: --drop-duplicates does not hide our shortcut when the symlink is dangling" {
+  local link own
+  install_fixture Foo.AppImage "Foo"
+  mkdir -p "$HOME/.local/share/foo-app"
+  link="$HOME/.local/share/foo-app/appimage"
+  ln -s "$HOME/.local/share/foo-app/missing" "$link"
+  printf '%s\n' '[Desktop Entry]' 'Type=Application' 'Name=Missing' \
+    "Exec=$link %U" >"$DESKTOP_DIR/foo-own.desktop"
+  own=$(cat "$DESKTOP_DIR/foo-own.desktop")
+  run omarchy-appimage-remove --drop-duplicates
+  [ "$status" -eq 0 ]
+  [ -z "$output" ]
+  ! grep -q '^NoDisplay=' "$DESKTOP_DIR/Foo.desktop"
+  ! grep -q '^X-AppImage-Suppressed=' "$DESKTOP_DIR/Foo.desktop"
+  [ "$(cat "$DESKTOP_DIR/foo-own.desktop")" = "$own" ]
+  [ -L "$link" ]
+  [ ! -e "$link" ]
+  [ ! -e "$HOME/.local/share/foo-app/missing" ]
+  [ -e "$APPS_DIR/Foo.AppImage" ]
+}
+
+@test "remove: --drop-duplicates does not hide our shortcut when the symlink names a directory" {
+  local link
+  install_fixture Foo.AppImage "Foo"
+  mkdir -p "$HOME/.local/share/foo-app/dir"
+  link="$HOME/.local/share/foo-app/appimage"
+  ln -s "$HOME/.local/share/foo-app/dir" "$link"
+  printf '%s\n' '[Desktop Entry]' 'Type=Application' 'Name=Dir' \
+    "Exec=$link %U" >"$DESKTOP_DIR/foo-own.desktop"
+  run omarchy-appimage-remove --drop-duplicates
+  [ "$status" -eq 0 ]
+  [ -z "$output" ]
+  ! grep -q '^NoDisplay=' "$DESKTOP_DIR/Foo.desktop"
+  [ -d "$HOME/.local/share/foo-app/dir" ]
+  [ -e "$APPS_DIR/Foo.AppImage" ]
+}
+
+@test "remove: --drop-duplicates ignores a hidden symlink that names the payload" {
+  local link nodisplay hidden
+  install_fixture Foo.AppImage "Foo"
+  mkdir -p "$HOME/.local/share/foo-app"
+  link="$HOME/.local/share/foo-app/appimage"
+  ln -s "$APPS_DIR/Foo.AppImage" "$link"
+  cat >"$DESKTOP_DIR/foo-nodisplay.desktop" <<EOF
+[Desktop Entry]
+Type=Application
+Name=Foo Handler
+NoDisplay=true
+Exec=$link %U
+EOF
+  cat >"$DESKTOP_DIR/foo-hidden.desktop" <<EOF
+[Desktop Entry]
+Type=Application
+Name=Foo Hidden
+Hidden=true
+Exec=$link %U
+EOF
+  nodisplay=$(cat "$DESKTOP_DIR/foo-nodisplay.desktop")
+  hidden=$(cat "$DESKTOP_DIR/foo-hidden.desktop")
+  run omarchy-appimage-remove --drop-duplicates
+  [ "$status" -eq 0 ]
+  [ -z "$output" ]
+  ! grep -q '^NoDisplay=' "$DESKTOP_DIR/Foo.desktop"
+  ! grep -q '^X-AppImage-Suppressed=' "$DESKTOP_DIR/Foo.desktop"
+  [ "$(cat "$DESKTOP_DIR/foo-nodisplay.desktop")" = "$nodisplay" ]
+  [ "$(cat "$DESKTOP_DIR/foo-hidden.desktop")" = "$hidden" ]
+  [ -e "$APPS_DIR/Foo.AppImage" ]
+  run omarchy-appimage-list
+  [[ $output == *'"name":"Foo"'* ]]
+}
+
+@test "remove: --drop-duplicates does not hide our shortcut when the Exec path is relative" {
+  install_fixture Foo.AppImage "Foo"
+  mkdir -p "$HOME/.local/share/foo-app"
+  ln -s "$APPS_DIR/Foo.AppImage" "$HOME/.local/share/foo-app/appimage"
+  printf '%s\n' '[Desktop Entry]' 'Type=Application' 'Name=Foo' \
+    'Exec=appimage %U' >"$DESKTOP_DIR/foo-own.desktop"
+  run env -C "$HOME/.local/share/foo-app" omarchy-appimage-remove --drop-duplicates
+  [ "$status" -eq 0 ]
+  [ -z "$output" ]
+  ! grep -q '^NoDisplay=' "$DESKTOP_DIR/Foo.desktop"
+  [ -e "$APPS_DIR/Foo.AppImage" ]
+}
+
 @test "remove: --drop-duplicates restores our shortcut when the other one is gone" {
   install_fixture Foo.AppImage "Foo"
   printf '%s\n' '[Desktop Entry]' 'Type=Application' 'Name=Foo' "Exec=$APPS_DIR/Foo.AppImage" >"$DESKTOP_DIR/foo-own.desktop"
@@ -370,6 +587,24 @@ assert_launcher_gone() {
   run omarchy-appimage-remove "Foo"
   assert_launcher_gone
   [ -e "$APPS_DIR/Foo.AppImage" ]
+  [[ $output == *"another launcher still uses it"* ]]
+}
+
+@test "remove: keeps a payload another launcher names through a symlink Exec" {
+  local link
+  install_fixture Foo.AppImage "Foo"
+  mkdir -p "$HOME/.local/share/foo-app"
+  link="$HOME/.local/share/foo-app/appimage"
+  ln -s "$APPS_DIR/Foo.AppImage" "$link"
+  printf '%s\n' '[Desktop Entry]' 'Type=Application' "Exec=$link %U" \
+    >"$DESKTOP_DIR/other.desktop"
+  run omarchy-appimage-remove "Foo"
+  assert_launcher_gone
+  [ -e "$APPS_DIR/Foo.AppImage" ]
+  [ ! -L "$APPS_DIR/Foo.AppImage" ]
+  [ -L "$link" ]
+  [ "$(readlink "$link")" = "$APPS_DIR/Foo.AppImage" ]
+  [ -e "$DESKTOP_DIR/other.desktop" ]
   [[ $output == *"another launcher still uses it"* ]]
 }
 

@@ -1958,6 +1958,23 @@ assert_same_app_replaced() {
   [[ $output == *"Kept the previous payload $APPS_DIR/App-1.0.AppImage: another launcher still uses it"* ]]
 }
 
+@test "install: --replace keeps a payload another launcher names through a symlink Exec" {
+  local link
+  install_same_app
+  mkdir -p "$HOME/.local/share/same-app"
+  link="$HOME/.local/share/same-app/appimage"
+  ln -s "$APPS_DIR/App-1.0.AppImage" "$link"
+  printf '%s\n' '[Desktop Entry]' 'Type=Application' 'Name=Other' \
+    "Exec=$link %U" >"$DESKTOP_DIR/other.desktop"
+  replace_same_app
+  assert_same_app_replaced
+  [ -e "$APPS_DIR/App-1.0.AppImage" ]
+  [ ! -L "$APPS_DIR/App-1.0.AppImage" ]
+  [ -L "$link" ]
+  [ "$(readlink "$link")" = "$APPS_DIR/App-1.0.AppImage" ]
+  [[ $output == *"Kept the previous payload $APPS_DIR/App-1.0.AppImage: another launcher still uses it"* ]]
+}
+
 @test "install: --replace keeps a payload another launcher names in TryExec" {
   install_same_app
   printf '%s\n' '[Desktop Entry]' 'Type=Application' 'Name=Other' \

@@ -25,17 +25,171 @@ desktop_payload_path() {
   printf '%s' "${payload//\\\\/\\}"
 }
 
-# True when the unescaped Exec or TryExec names this payload as its own word.
-# Quotes are turned into spaces first. The payload is a literal, not a pattern.
+# First field of an Exec or TryExec value. A surrounding quote is removed and
+# the characters inside are copied as they are. Nothing in the field is run.
+# Duplicated in omarchy-appimage-install; the two copies must stay in step.
+exec_program_token() {
+  local exec=$1 i=0 n=0 c="" quoted="" out=""
+  n=${#exec}
+  if ((n > 65536)); then
+    return 1
+  fi
+  while ((i < n)); do
+    c=${exec:i:1}
+    [[ $c == ' ' || $c == $'\t' ]] || break
+    i=$((i + 1))
+  done
+  if ((i >= n)); then
+    return 1
+  fi
+  c=${exec:i:1}
+  if [[ $c == '"' || $c == "'" ]]; then
+    quoted=$c
+    i=$((i + 1))
+    while ((i < n)); do
+      c=${exec:i:1}
+      if [[ $c == "$quoted" ]]; then
+        [[ -n $out ]] || return 1
+        printf '%s' "$out"
+        return 0
+      fi
+      out+="$c"
+      i=$((i + 1))
+      if ((${#out} > 4096)); then
+        return 1
+      fi
+    done
+    return 1
+  fi
+  while ((i < n)); do
+    c=${exec:i:1}
+    [[ $c == ' ' || $c == $'\t' ]] && break
+    out+="$c"
+    i=$((i + 1))
+    if ((${#out} > 4096)); then
+      return 1
+    fi
+  done
+  [[ -n $out ]] || return 1
+  printf '%s' "$out"
+}
+
+# 0 when $2 is $1 or a path under $1 with no .. component.
+# Duplicated in omarchy-appimage-install; the two copies must stay in step.
+exec_under_home() {
+  local home=$1 path=$2 rest="" part=""
+  [[ $home == /* && $home != / ]] || return 1
+  [[ $path == "$home" || $path == "$home"/* ]] || return 1
+  [[ $path != *$'\n'* && $path != *$'\r'* ]] || return 1
+  rest=${path#"$home"}
+  while [[ $rest == /* ]]; do
+    rest=${rest#/}
+  done
+  while [[ -n $rest ]]; do
+    part=${rest%%/*}
+    if [[ $part == '..' ]]; then
+      return 1
+    fi
+    if [[ $rest == */* ]]; then
+      rest=${rest#*/}
+      while [[ $rest == /* ]]; do
+        rest=${rest#/}
+      done
+    else
+      rest=""
+    fi
+  done
+  return 0
+}
+
+# Absolute program path, or a ~/ or $HOME form that stays under this user's
+# home. Relative paths, ~otheruser, and any other expansion are refused.
+# The characters are not evaluated.
+# Duplicated in omarchy-appimage-install; the two copies must stay in step.
+exec_expand_program() {
+  local token=$1 home=$HOME expanded=""
+  [[ -n $token ]] || return 1
+  if ((${#token} > 4096)); then
+    return 1
+  fi
+  [[ $token != *$'\n'* && $token != *$'\r'* && $token != *$'\t'* ]] || return 1
+  if [[ $token == /* ]]; then
+    printf '%s' "$token"
+    return 0
+  fi
+  [[ $home == /* && $home != / ]] || return 1
+  [[ $home != *$'\n'* && $home != *$'\r'* && $home != *$'\t'* ]] || return 1
+  if [[ $token == \~ ]]; then
+    expanded=$home
+  elif [[ $token == \~/* ]]; then
+    expanded="$home/${token:2}"
+  elif [[ $token == \$HOME ]]; then
+    expanded=$home
+  elif [[ $token == \$HOME/* ]]; then
+    expanded="$home/${token:6}"
+  elif [[ $token == \$\{HOME\} ]]; then
+    expanded=$home
+  elif [[ $token == \$\{HOME\}/* ]]; then
+    expanded="$home/${token:8}"
+  else
+    return 1
+  fi
+  if ((${#expanded} > 4096)); then
+    return 1
+  fi
+  exec_under_home "$home" "$expanded" || return 1
+  printf '%s' "$expanded"
+}
+
+# Canonical path of one regular file, or status 1. Read-only: readlink and
+# stat only, each under a short timeout. A dangling link, a directory, or
+# anything that is not a regular file is status 1. 4096 is past PATH_MAX.
+# Duplicated in omarchy-appimage-install; the two copies must stay in step.
+exec_resolve_regular() {
+  local path=$1 resolved="" raw=""
+  [[ $path == /* ]] || return 1
+  if ((${#path} > 4096)); then
+    return 1
+  fi
+  [[ $path != *$'\n'* && $path != *$'\r'* ]] || return 1
+  # timeout signals its own process group, so a stuck walk cannot outlive this.
+  resolved=$(/usr/bin/timeout -k 1 -- 2 /usr/bin/readlink -e -- "$path" 2>/dev/null) || return 1
+  [[ $resolved == /* ]] || return 1
+  if ((${#resolved} > 4096)); then
+    return 1
+  fi
+  [[ $resolved != *$'\n'* && $resolved != *$'\r'* ]] || return 1
+  raw=$(/usr/bin/timeout -k 1 -- 2 /usr/bin/stat -c '%f' -- "$resolved" 2>/dev/null) || return 1
+  [[ $raw =~ ^[0-9a-fA-F]+$ ]] || return 1
+  # S_IFMT is 0170000 and S_IFREG is 0100000. stat is not given -L, so a
+  # symlink left at the canonical path is not a regular file.
+  if (((16#$raw & 8#170000) != 8#100000)); then
+    return 1
+  fi
+  printf '%s' "$resolved"
+}
+
+# True when Exec or TryExec names this payload as its own word, or when the
+# program path resolves to that same regular file. Quotes are turned into
+# spaces for the word match. The program path is not evaluated. A path that
+# cannot be resolved is not a match.
+# Duplicated in omarchy-appimage-install; the two copies must stay in step.
 exec_mentions_payload() {
-  local exec=$1 payload=$2 wrapped candidate
+  local exec=$1 payload=$2 wrapped candidate token="" path="" path_real="" payload_real=""
   [[ -n $payload ]] || return 1
   [[ $payload != *$'\n'* && $payload != *$'\r'* ]] || return 1
   wrapped=" $exec "
   wrapped=${wrapped//\"/ }
   wrapped=${wrapped//\'/ }
   candidate=${wrapped%%" $payload "*}
-  [[ $candidate != "$wrapped" ]]
+  if [[ $candidate != "$wrapped" ]]; then
+    return 0
+  fi
+  token=$(exec_program_token "$exec") || return 1
+  path=$(exec_expand_program "$token") || return 1
+  path_real=$(exec_resolve_regular "$path") || return 1
+  payload_real=$(exec_resolve_regular "$payload") || return 1
+  [[ $path_real == "$payload_real" ]]
 }
 
 # Delete check. A regular non-symlink launcher whose Exec names
@@ -235,8 +389,9 @@ say_payload_changed() {
 }
 
 # 0 when this launcher names the payload. 2 when the file cannot be read.
-# 1 when it does not name the payload. Exec and TryExec stay raw, matching
-# the previous scan. Duplicated in omarchy-appimage-install.
+# 1 when it does not name the payload. Exec and TryExec stay raw. A program
+# path that resolves to the same regular file counts.
+# Duplicated in omarchy-appimage-install.
 launcher_names_payload() {
   local file=$1 payload=$2 stored="" exec_line="" try_line=""
   stored=$(desktop_key_unescaped "$file" X-AppImage-Payload) || return 2
