@@ -234,32 +234,19 @@ exec_expand_program() {
   printf '%s' "$expanded"
 }
 
-# Absolute readlink. OMARCHY_APPIMAGE_READLINK is a test override and must
-# itself be absolute, so this never searches PATH. Duplicated in
-# omarchy-appimage-remove; the two copies must stay in step.
-exec_readlink_bin() {
-  local bin="${OMARCHY_APPIMAGE_READLINK-}"
-  if [[ $bin == /* && $bin != *$'\n'* && $bin != *$'\r'* && $bin != *$'\t'* ]]; then
-    printf '%s' "$bin"
-    return 0
-  fi
-  printf '%s' /usr/bin/readlink
-}
-
 # 0 and a path: canonical regular file. 1: the walk finished and the result
 # is not a regular file. 2: readlink or stat failed, timed out, or returned
 # nothing usable. Read-only, each under a short timeout. 4096 is past PATH_MAX.
 # Duplicated in omarchy-appimage-remove; the two copies must stay in step.
 exec_resolve_regular() {
-  local path=$1 resolved="" raw="" readlink_bin=""
+  local path=$1 resolved="" raw=""
   [[ $path == /* ]] || return 2
   if ((${#path} > 4096)); then
     return 2
   fi
   [[ $path != *$'\n'* && $path != *$'\r'* ]] || return 2
-  readlink_bin=$(exec_readlink_bin)
   # timeout signals its own process group, so a stuck walk cannot outlive this.
-  resolved=$(/usr/bin/timeout -k 1 -- 2 "$readlink_bin" -e -- "$path" 2>/dev/null) || return 2
+  resolved=$(/usr/bin/timeout -k 1 -- 2 /usr/bin/readlink -e -- "$path" 2>/dev/null) || return 2
   [[ $resolved == /* ]] || return 2
   if ((${#resolved} > 4096)); then
     return 2

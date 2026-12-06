@@ -2362,26 +2362,17 @@ restore_launcher_modes() {
   [[ $output == *"You can now find"* ]]
 }
 
-# Stalls readlink -e only for a path whose final component is stall-link.
-stall_readlink() {
-  local dir="$TESTROOT/readlink-bin"
-  mkdir -p "$dir"
-  cat >"$dir/readlink" <<EOF
-#!/bin/bash
-marker='$TESTROOT/readlink-stalled'
-for arg in "\$@"; do
-  case \$arg in
-  *"/stall-link")
-    printf '%s\n' "\$arg" >>"\$marker"
-    sleep 30
-    exit 1
-    ;;
-  esac
-done
-exec /usr/bin/readlink "\$@"
-EOF
-  chmod +x "$dir/readlink"
-  printf '%s\n' "$dir/readlink"
+# Functions only. The helper's argument loop starts at ARGS=() and is left out,
+# so sourcing does not run an install.
+source_check_functions() {
+  local src=$1
+  local extract="$TESTROOT/check-fns.bash"
+  if ! awk '/^ARGS=\(\)/ { found = 1; exit } { print } END { if (!found) exit 1 }' "$src" >"$extract"; then
+    echo "could not extract helper functions from $src" >&2
+    return 1
+  fi
+  # shellcheck disable=SC1090
+  source "$extract"
 }
 
 foreign_exec() {
@@ -2405,24 +2396,33 @@ foreign_exec() {
   [[ $output != *"another launcher still uses it"* ]]
 }
 
-@test "install: --replace keeps the payload when a launcher reference times out" {
-  local bin link
+# A finished walk of this symlink names the payload. Status 2 is what a failed
+# or timed-out /usr/bin/readlink returns. The shipped check calls that binary
+# under /usr/bin/timeout, and this test cannot stall it, so the override exists
+# only here and forces that status.
+@test "install: --replace keeps the payload when a launcher reference cannot be resolved" {
+  local link
   install_same_app
   mkdir -p "$HOME/.local/share/same-app"
-  link="$HOME/.local/share/same-app/stall-link"
+  link="$HOME/.local/share/same-app/appimage"
   ln -s "$APPS_DIR/App-1.0.AppImage" "$link"
   foreign_exec "$link %U"
-  bin=$(stall_readlink)
-  rm -f "$TESTROOT/readlink-stalled"
-  make_appimage "$HOME/Downloads/App-2.0.AppImage" --name "Same App" --version "2.0"
-  run timeout 20 env OMARCHY_APPIMAGE_READLINK="$bin" \
-    omarchy-appimage-install --replace "$HOME/Downloads/App-2.0.AppImage"
-  [ -s "$TESTROOT/readlink-stalled" ]
-  assert_same_app_replaced
+  source_check_functions "$REPO_ROOT/bin/omarchy-appimage-install"
+  run payload_kept_reason "$APPS_DIR/App-1.0.AppImage" "$DESKTOP_DIR/Same App.desktop"
+  [ "$status" -eq 0 ]
+  [ "$output" = "another launcher still uses it" ]
+  : >"$TESTROOT/resolve-calls"
+  exec_resolve_regular() {
+    printf '%s\n' "$1" >>"$TESTROOT/resolve-calls"
+    return 2
+  }
+  run payload_kept_reason "$APPS_DIR/App-1.0.AppImage" "$DESKTOP_DIR/Same App.desktop"
+  [ "$status" -eq 0 ]
+  [ "$output" = "it may still be in use" ]
+  grep -Fqx -- "$link" "$TESTROOT/resolve-calls"
   [ -e "$APPS_DIR/App-1.0.AppImage" ]
   [ -L "$link" ]
-  [[ $output == *"Kept the previous payload $APPS_DIR/App-1.0.AppImage: it may still be in use"* ]]
-  [[ $output != *"another launcher still uses it"* ]]
+  [ "$(readlink "$link")" = "$APPS_DIR/App-1.0.AppImage" ]
 }
 
 @test "install: --replace keeps the payload when a launcher reference is not readable" {

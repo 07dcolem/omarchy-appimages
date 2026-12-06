@@ -803,27 +803,17 @@ restore_launcher_modes() {
   [[ $output == *"Kept the previous payload $APPS_DIR/Foo.AppImage: it may still be in use"* ]]
 }
 
-# Stalls readlink -e only for a path whose final component is stall-link.
-# OMARCHY_APPIMAGE_READLINK must be absolute. Prints that path.
-stall_readlink() {
-  local dir="$TESTROOT/readlink-bin"
-  mkdir -p "$dir"
-  cat >"$dir/readlink" <<EOF
-#!/bin/bash
-marker='$TESTROOT/readlink-stalled'
-for arg in "\$@"; do
-  case \$arg in
-  *"/stall-link")
-    printf '%s\n' "\$arg" >>"\$marker"
-    sleep 30
-    exit 1
-    ;;
-  esac
-done
-exec /usr/bin/readlink "\$@"
-EOF
-  chmod +x "$dir/readlink"
-  printf '%s\n' "$dir/readlink"
+# Functions only. The helper's argument loop starts at ARGS=() and is left out,
+# so sourcing does not run a removal.
+source_check_functions() {
+  local src=$1
+  local extract="$TESTROOT/check-fns.bash"
+  if ! awk '/^ARGS=\(\)/ { found = 1; exit } { print } END { if (!found) exit 1 }' "$src" >"$extract"; then
+    echo "could not extract helper functions from $src" >&2
+    return 1
+  fi
+  # shellcheck disable=SC1090
+  source "$extract"
 }
 
 foreign_exec() {
@@ -858,29 +848,39 @@ assert_shortcut_visible() {
   [[ $output != *"another launcher still uses it"* ]]
 }
 
-@test "remove: a timed-out resolve keeps the payload and does not hide our shortcut" {
-  local bin link
+# A finished walk of this symlink names the payload. Status 2 is what a failed
+# or timed-out /usr/bin/readlink returns. The shipped check calls that binary
+# under /usr/bin/timeout, and this test cannot stall it, so the override exists
+# only here and forces that status.
+@test "remove: a failed resolve keeps the payload and does not hide our shortcut" {
+  local link
   install_fixture Foo.AppImage "Foo"
   mkdir -p "$HOME/.local/share/foo-app"
-  link="$HOME/.local/share/foo-app/stall-link"
+  link="$HOME/.local/share/foo-app/appimage"
   ln -s "$APPS_DIR/Foo.AppImage" "$link"
   foreign_exec "$link %U"
-  bin=$(stall_readlink)
-  rm -f "$TESTROOT/readlink-stalled"
-  run timeout 20 env OMARCHY_APPIMAGE_READLINK="$bin" omarchy-appimage-remove --drop-duplicates
+  source_check_functions "$REPO_ROOT/bin/omarchy-appimage-remove"
+  run payload_kept_reason "$APPS_DIR/Foo.AppImage" "$DESKTOP_DIR/Foo.desktop"
   [ "$status" -eq 0 ]
-  [ -s "$TESTROOT/readlink-stalled" ]
+  [ "$output" = "another launcher still uses it" ]
+  : >"$TESTROOT/resolve-calls"
+  exec_resolve_regular() {
+    printf '%s\n' "$1" >>"$TESTROOT/resolve-calls"
+    return 2
+  }
+  run reconcile_shortcuts hide
+  [ "$status" -eq 0 ]
   [ -z "$output" ]
   assert_shortcut_visible
-  rm -f "$TESTROOT/readlink-stalled"
-  run timeout 20 env OMARCHY_APPIMAGE_READLINK="$bin" omarchy-appimage-remove "Foo"
-  [ -s "$TESTROOT/readlink-stalled" ]
-  assert_launcher_gone
+  run payload_kept_reason "$APPS_DIR/Foo.AppImage" "$DESKTOP_DIR/Foo.desktop"
+  [ "$status" -eq 0 ]
+  [ "$output" = "it may still be in use" ]
+  grep -Fqx -- "$link" "$TESTROOT/resolve-calls"
   [ -e "$APPS_DIR/Foo.AppImage" ]
   [ -L "$link" ]
   [ "$(readlink "$link")" = "$APPS_DIR/Foo.AppImage" ]
-  [[ $output == *"Kept the previous payload $APPS_DIR/Foo.AppImage: it may still be in use"* ]]
-  [[ $output != *"another launcher still uses it"* ]]
+  [ -e "$DESKTOP_DIR/foreign.desktop" ]
+  [ -e "$DESKTOP_DIR/Foo.desktop" ]
 }
 
 @test "remove: a permission-denied resolve keeps the payload and does not hide our shortcut" {
