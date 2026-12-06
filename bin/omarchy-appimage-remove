@@ -141,26 +141,39 @@ exec_expand_program() {
   printf '%s' "$expanded"
 }
 
-# Canonical path of one regular file, or status 1. Read-only: readlink and
-# stat only, each under a short timeout. A dangling link, a directory, or
-# anything that is not a regular file is status 1. 4096 is past PATH_MAX.
+# Absolute readlink. OMARCHY_APPIMAGE_READLINK is a test override and must
+# itself be absolute, so this never searches PATH. Duplicated in
+# omarchy-appimage-install; the two copies must stay in step.
+exec_readlink_bin() {
+  local bin="${OMARCHY_APPIMAGE_READLINK-}"
+  if [[ $bin == /* && $bin != *$'\n'* && $bin != *$'\r'* && $bin != *$'\t'* ]]; then
+    printf '%s' "$bin"
+    return 0
+  fi
+  printf '%s' /usr/bin/readlink
+}
+
+# 0 and a path: canonical regular file. 1: the walk finished and the result
+# is not a regular file. 2: readlink or stat failed, timed out, or returned
+# nothing usable. Read-only, each under a short timeout. 4096 is past PATH_MAX.
 # Duplicated in omarchy-appimage-install; the two copies must stay in step.
 exec_resolve_regular() {
-  local path=$1 resolved="" raw=""
-  [[ $path == /* ]] || return 1
+  local path=$1 resolved="" raw="" readlink_bin=""
+  [[ $path == /* ]] || return 2
   if ((${#path} > 4096)); then
-    return 1
+    return 2
   fi
-  [[ $path != *$'\n'* && $path != *$'\r'* ]] || return 1
+  [[ $path != *$'\n'* && $path != *$'\r'* ]] || return 2
+  readlink_bin=$(exec_readlink_bin)
   # timeout signals its own process group, so a stuck walk cannot outlive this.
-  resolved=$(/usr/bin/timeout -k 1 -- 2 /usr/bin/readlink -e -- "$path" 2>/dev/null) || return 1
-  [[ $resolved == /* ]] || return 1
+  resolved=$(/usr/bin/timeout -k 1 -- 2 "$readlink_bin" -e -- "$path" 2>/dev/null) || return 2
+  [[ $resolved == /* ]] || return 2
   if ((${#resolved} > 4096)); then
-    return 1
+    return 2
   fi
-  [[ $resolved != *$'\n'* && $resolved != *$'\r'* ]] || return 1
-  raw=$(/usr/bin/timeout -k 1 -- 2 /usr/bin/stat -c '%f' -- "$resolved" 2>/dev/null) || return 1
-  [[ $raw =~ ^[0-9a-fA-F]+$ ]] || return 1
+  [[ $resolved != *$'\n'* && $resolved != *$'\r'* ]] || return 2
+  raw=$(/usr/bin/timeout -k 1 -- 2 /usr/bin/stat -c '%f' -- "$resolved" 2>/dev/null) || return 2
+  [[ $raw =~ ^[0-9a-fA-F]+$ ]] || return 2
   # S_IFMT is 0170000 and S_IFREG is 0100000. stat is not given -L, so a
   # symlink left at the canonical path is not a regular file.
   if (((16#$raw & 8#170000) != 8#100000)); then
@@ -169,13 +182,114 @@ exec_resolve_regular() {
   printf '%s' "$resolved"
 }
 
-# True when Exec or TryExec names this payload as its own word, or when the
-# program path resolves to that same regular file. Quotes are turned into
-# spaces for the word match. The program path is not evaluated. A path that
-# cannot be resolved is not a match.
+# 0 when $1 is a relative path or ~otheruser form expand already refuses.
+# Overlong tokens, control characters, and ~/ or $HOME forms are not that
+# case. Duplicated in omarchy-appimage-install; the two copies must stay in step.
+exec_token_unrelated() {
+  local token=$1
+  [[ -n $token ]] || return 0
+  ((${#token} <= 4096)) || return 1
+  [[ $token != *$'\n'* && $token != *$'\r'* && $token != *$'\t'* ]] || return 1
+  [[ $token != /* ]] || return 1
+  [[ $token != \~ && $token != \~/* ]] || return 1
+  [[ $token != \$HOME && $token != \$HOME/* ]] || return 1
+  [[ $token != \$\{HOME\} && $token != \$\{HOME\}/* ]] || return 1
+  return 0
+}
+
+# 0 when any slash-separated piece of $1 equals $2.
 # Duplicated in omarchy-appimage-install; the two copies must stay in step.
+exec_has_component() {
+  local path=$1 name=$2 rest="" part=""
+  [[ -n $name && $name != "/" && $name != "." && $name != ".." ]] || return 1
+  rest=$path
+  while [[ $rest == /* ]]; do
+    rest=${rest#/}
+  done
+  while [[ -n $rest ]]; do
+    part=${rest%%/*}
+    [[ $part == "$name" ]] && return 0
+    if [[ $rest == */* ]]; then
+      rest=${rest#*/}
+      while [[ $rest == /* ]]; do
+        rest=${rest#/}
+      done
+    else
+      rest=""
+    fi
+  done
+  return 1
+}
+
+# 0 when $1 or $2 names this payload's app, slug, basename, or directory.
+# The directory is the payload's own directory or Applications.
+# Duplicated in omarchy-appimage-install; the two copies must stay in step.
+exec_names_payload() {
+  local token=$1 path=$2 payload=$3
+  local base="" stem="" slug="" dir="" apps=""
+  [[ $payload == /* ]] || return 1
+  base=${payload##*/}
+  [[ -n $base && $base != "." && $base != ".." ]] || return 1
+  dir=${payload%/*}
+  apps=${APPIMAGE_DIR-}
+  if [[ $dir == /* && $dir != / ]]; then
+    [[ $path == "$dir" || ${path#"$dir"/} != "$path" ]] && return 0
+    [[ $token == "$dir" || ${token#"$dir"/} != "$token" ]] && return 0
+  fi
+  if [[ $apps == /* && $apps != / ]]; then
+    [[ $path == "$apps" || ${path#"$apps"/} != "$path" ]] && return 0
+    [[ $token == "$apps" || ${token#"$apps"/} != "$token" ]] && return 0
+  fi
+  exec_has_component "$path" "$base" && return 0
+  exec_has_component "$token" "$base" && return 0
+  stem=$base
+  if [[ $stem == *.AppImage ]]; then
+    stem=${stem%.AppImage}
+  elif [[ $stem == *.appimage ]]; then
+    stem=${stem%.appimage}
+  fi
+  if [[ -n $stem && $stem != "$base" ]]; then
+    exec_has_component "$path" "$stem" && return 0
+    exec_has_component "$token" "$stem" && return 0
+    slug=${stem,,}
+    slug=${slug//[^[:alnum:]]/-}
+    while [[ $slug == *--* ]]; do
+      slug=${slug//--/-}
+    done
+    slug=${slug#-}
+    slug=${slug%-}
+    if [[ -n $slug && $slug != "$stem" ]]; then
+      exec_has_component "$path" "$slug" && return 0
+      exec_has_component "$token" "$slug" && return 0
+    fi
+  fi
+  return 1
+}
+
+# 0 when a failed resolve of this path must keep the payload. A symlink is
+# relevant without following it. A path we cannot lstat is relevant. So is a
+# path that names the payload. Duplicated in omarchy-appimage-install.
+exec_unresolved_relevant() {
+  local token=$1 path=$2 payload=$3
+  [[ $path == /* ]] || return 0
+  if [[ -L $path ]]; then
+    return 0
+  fi
+  if ! /usr/bin/stat -c '%f' -- "$path" >/dev/null 2>&1; then
+    return 0
+  fi
+  exec_names_payload "$token" "$path" "$payload"
+}
+
+# 0 when Exec or TryExec names this payload as its own word, or when the
+# program path resolves to that same regular file. 1 when the check finished
+# and the path is not this payload. 2 when a relevant program path could not
+# be resolved. Quotes are turned into spaces for the word match. The program
+# path is not evaluated. Duplicated in omarchy-appimage-install; the two copies
+# must stay in step.
 exec_mentions_payload() {
-  local exec=$1 payload=$2 wrapped candidate token="" path="" path_real="" payload_real=""
+  local exec=$1 payload=$2 wrapped candidate token="" path=""
+  local path_real="" payload_real="" path_rc=2 payload_rc=2
   [[ -n $payload ]] || return 1
   [[ $payload != *$'\n'* && $payload != *$'\r'* ]] || return 1
   wrapped=" $exec "
@@ -185,11 +299,38 @@ exec_mentions_payload() {
   if [[ $candidate != "$wrapped" ]]; then
     return 0
   fi
-  token=$(exec_program_token "$exec") || return 1
-  path=$(exec_expand_program "$token") || return 1
-  path_real=$(exec_resolve_regular "$path") || return 1
-  payload_real=$(exec_resolve_regular "$payload") || return 1
-  [[ $path_real == "$payload_real" ]]
+  if ! token=$(exec_program_token "$exec"); then
+    # A blank field names nothing. A broken token is unfinished.
+    if [[ -z ${exec//[[:space:]]/} ]]; then
+      return 1
+    fi
+    return 2
+  fi
+  if ! path=$(exec_expand_program "$token"); then
+    if exec_token_unrelated "$token"; then
+      return 1
+    fi
+    return 2
+  fi
+  path_real=$(exec_resolve_regular "$path") && path_rc=0 || path_rc=$?
+  if ((path_rc == 0)); then
+    payload_real=$(exec_resolve_regular "$payload") && payload_rc=0 || payload_rc=$?
+    if ((payload_rc != 0)); then
+      return 2
+    fi
+    if [[ $path_real == "$payload_real" ]]; then
+      return 0
+    fi
+    return 1
+  fi
+  # The walk finished on something that is not a regular file.
+  if ((path_rc == 1)); then
+    return 1
+  fi
+  if exec_unresolved_relevant "$token" "$path" "$payload"; then
+    return 2
+  fi
+  return 1
 }
 
 # Delete check. A regular non-symlink launcher whose Exec names
@@ -388,18 +529,29 @@ say_payload_changed() {
   printf '%s\n' "Left the app file in place: it changed since install."
 }
 
-# 0 when this launcher names the payload. 2 when the file cannot be read.
-# 1 when it does not name the payload. Exec and TryExec stay raw. A program
-# path that resolves to the same regular file counts.
-# Duplicated in omarchy-appimage-install.
+# 0 when this launcher names the payload. 2 when the file cannot be read or a
+# relevant Exec/TryExec path cannot be resolved. 1 when the check finished and
+# the launcher does not name the payload. Exec and TryExec stay raw. A program
+# path that resolves to the same regular file counts. A failed resolve is not
+# "unused". Duplicated in omarchy-appimage-install.
 launcher_names_payload() {
   local file=$1 payload=$2 stored="" exec_line="" try_line=""
+  local exec_rc=0 try_rc=0
   stored=$(desktop_key_unescaped "$file" X-AppImage-Payload) || return 2
   [[ -n $stored && $stored == "$payload" ]] && return 0
   exec_line=$(desktop_key_raw "$file" Exec) || return 2
   try_line=$(desktop_key_raw "$file" TryExec) || return 2
-  exec_mentions_payload "$exec_line" "$payload" && return 0
-  exec_mentions_payload "$try_line" "$payload" && return 0
+  exec_mentions_payload "$exec_line" "$payload" && exec_rc=0 || exec_rc=$?
+  if ((exec_rc == 0)); then
+    return 0
+  fi
+  exec_mentions_payload "$try_line" "$payload" && try_rc=0 || try_rc=$?
+  if ((try_rc == 0)); then
+    return 0
+  fi
+  if ((exec_rc == 2 || try_rc == 2)); then
+    return 2
+  fi
   return 1
 }
 
@@ -419,7 +571,8 @@ launcher_names_icon() {
 # Status 0: a readable launcher names it, the 400-file cap was hit, or the
 # launchers directory is missing or a symlink. Status 2: the scan cannot
 # prove the path is unused (listing error, or a candidate that is unreadable,
-# oversized, a symlink, not a regular file, or unreadable on read). Status 1
+# oversized, a symlink, not a regular file, or unreadable on read, or a
+# relevant program path that cannot be resolved). Status 1
 # only after a complete scan finds no reference. Find's status is the
 # command's own status: a process substitution would hide it.
 # Duplicated in omarchy-appimage-install; the two copies must stay in step.
@@ -612,12 +765,13 @@ rewrite_launcher() {
 }
 
 # Hide this plugin's app-launcher shortcut when another visible desktop file
-# names the same payload, or show it again. The desktop file, its icon, and
-# the AppImage stay, so the panel list does not lose the app.
+# names the same payload, or show it again. Only a confirmed match hides it.
+# A path that cannot be resolved leaves the shortcut visible. The desktop
+# file, its icon, and the AppImage stay, so the panel list does not lose the app.
 reconcile_shortcuts() {
   local mode=$1
   local -a plugin_files=() plugin_payloads=() foreign_execs=()
-  local file count=0 payload exec_line try_line mentioned
+  local file count=0 payload exec_line try_line mentioned mention
   local i changes=0 hidden=0 restored=0
   local hidden_name="" restored_name=""
   [[ $mode == hide || $mode == show ]] || return 1
@@ -647,7 +801,9 @@ reconcile_shortcuts() {
     mentioned=0
     if [[ $mode == hide ]]; then
       for exec_line in "${foreign_execs[@]}"; do
-        if exec_mentions_payload "$exec_line" "$payload"; then
+        exec_mentions_payload "$exec_line" "$payload" && mention=0 || mention=$?
+        # Status 2 is an unresolved reference. It does not hide our shortcut.
+        if ((mention == 0)); then
           mentioned=1
           break
         fi

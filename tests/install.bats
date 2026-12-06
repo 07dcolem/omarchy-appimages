@@ -2362,6 +2362,141 @@ restore_launcher_modes() {
   [[ $output == *"You can now find"* ]]
 }
 
+# Stalls readlink -e only for a path whose final component is stall-link.
+stall_readlink() {
+  local dir="$TESTROOT/readlink-bin"
+  mkdir -p "$dir"
+  cat >"$dir/readlink" <<EOF
+#!/bin/bash
+marker='$TESTROOT/readlink-stalled'
+for arg in "\$@"; do
+  case \$arg in
+  *"/stall-link")
+    printf '%s\n' "\$arg" >>"\$marker"
+    sleep 30
+    exit 1
+    ;;
+  esac
+done
+exec /usr/bin/readlink "\$@"
+EOF
+  chmod +x "$dir/readlink"
+  printf '%s\n' "$dir/readlink"
+}
+
+foreign_exec() {
+  printf '%s\n' '[Desktop Entry]' 'Type=Application' 'Name=Foreign' \
+    "Exec=$1" >"$DESKTOP_DIR/foreign.desktop"
+}
+
+@test "install: --replace keeps the payload when a foreign Exec is a dangling symlink" {
+  local link
+  install_same_app
+  link="$APPS_DIR/App-1.0.AppImage.link"
+  ln -s "$APPS_DIR/missing/App-1.0.AppImage" "$link"
+  foreign_exec "$link %U"
+  replace_same_app
+  assert_same_app_replaced
+  [ -e "$APPS_DIR/App-1.0.AppImage" ]
+  [ -L "$link" ]
+  [ ! -e "$link" ]
+  [ -e "$DESKTOP_DIR/foreign.desktop" ]
+  [[ $output == *"Kept the previous payload $APPS_DIR/App-1.0.AppImage: it may still be in use"* ]]
+  [[ $output != *"another launcher still uses it"* ]]
+}
+
+@test "install: --replace keeps the payload when a launcher reference times out" {
+  local bin link
+  install_same_app
+  mkdir -p "$HOME/.local/share/same-app"
+  link="$HOME/.local/share/same-app/stall-link"
+  ln -s "$APPS_DIR/App-1.0.AppImage" "$link"
+  foreign_exec "$link %U"
+  bin=$(stall_readlink)
+  rm -f "$TESTROOT/readlink-stalled"
+  make_appimage "$HOME/Downloads/App-2.0.AppImage" --name "Same App" --version "2.0"
+  run timeout 20 env OMARCHY_APPIMAGE_READLINK="$bin" \
+    omarchy-appimage-install --replace "$HOME/Downloads/App-2.0.AppImage"
+  [ -s "$TESTROOT/readlink-stalled" ]
+  assert_same_app_replaced
+  [ -e "$APPS_DIR/App-1.0.AppImage" ]
+  [ -L "$link" ]
+  [[ $output == *"Kept the previous payload $APPS_DIR/App-1.0.AppImage: it may still be in use"* ]]
+  [[ $output != *"another launcher still uses it"* ]]
+}
+
+@test "install: --replace keeps the payload when a launcher reference is not readable" {
+  local blocked link
+  install_same_app
+  mkdir -p "$HOME/.local/share/same-app"
+  blocked="$HOME/.local/share/same-blocked"
+  mkdir -p "$blocked"
+  printf 'secret\n' >"$blocked/target"
+  link="$HOME/.local/share/same-app/appimage"
+  ln -s "$blocked/target" "$link"
+  chmod 000 "$blocked"
+  foreign_exec "$link %U"
+  make_appimage "$HOME/Downloads/App-2.0.AppImage" --name "Same App" --version "2.0"
+  run timeout 20 omarchy-appimage-install --replace "$HOME/Downloads/App-2.0.AppImage"
+  chmod u+rwx "$blocked"
+  assert_same_app_replaced
+  [ -e "$APPS_DIR/App-1.0.AppImage" ]
+  [ -L "$link" ]
+  [ "$(cat "$blocked/target")" = "secret" ]
+  [[ $output == *"Kept the previous payload $APPS_DIR/App-1.0.AppImage: it may still be in use"* ]]
+  [[ $output != *"another launcher still uses it"* ]]
+}
+
+@test "install: --replace keeps the payload when a foreign Exec cannot be classified" {
+  install_same_app
+  foreign_exec "/no/such/omarchy-appimage-ref"
+  replace_same_app
+  assert_same_app_replaced
+  [ -e "$APPS_DIR/App-1.0.AppImage" ]
+  [[ $output == *"Kept the previous payload $APPS_DIR/App-1.0.AppImage: it may still be in use"* ]]
+}
+
+@test "install: --replace deletes the payload when a foreign Exec is a different file" {
+  install_same_app
+  mkdir -p "$HOME/.local/share/same-app"
+  printf 'other\n' >"$HOME/.local/share/same-app/other"
+  foreign_exec "$HOME/.local/share/same-app/other %U"
+  replace_same_app
+  assert_same_app_replaced
+  [ ! -e "$APPS_DIR/App-1.0.AppImage" ]
+  [ "$(cat "$HOME/.local/share/same-app/other")" = "other" ]
+  [[ $output == *"Removed the previous payload"* ]]
+  [[ $output != *"may still be in use"* ]]
+  [[ $output != *"another launcher still uses it"* ]]
+}
+
+@test "install: --replace deletes the payload when a foreign symlink names a different file" {
+  local link
+  install_same_app
+  mkdir -p "$HOME/.local/share/same-app"
+  printf 'other\n' >"$HOME/.local/share/same-app/other"
+  link="$HOME/.local/share/same-app/appimage"
+  ln -s "$HOME/.local/share/same-app/other" "$link"
+  foreign_exec "$link %U"
+  replace_same_app
+  assert_same_app_replaced
+  [ ! -e "$APPS_DIR/App-1.0.AppImage" ]
+  [ -L "$link" ]
+  [ "$(cat "$HOME/.local/share/same-app/other")" = "other" ]
+  [[ $output == *"Removed the previous payload"* ]]
+  [[ $output != *"may still be in use"* ]]
+}
+
+@test "install: --replace deletes the payload when the only other Exec is relative" {
+  install_same_app
+  foreign_exec "appimage %U"
+  replace_same_app
+  assert_same_app_replaced
+  [ ! -e "$APPS_DIR/App-1.0.AppImage" ]
+  [[ $output == *"Removed the previous payload"* ]]
+  [[ $output != *"may still be in use"* ]]
+}
+
 @test "install: a pre-existing icon survives replace and remove" {
   local mode sum icon sha
   printf 'kept-icon\n' >"$ICONS_DIR/foo.png"

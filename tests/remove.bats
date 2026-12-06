@@ -803,6 +803,179 @@ restore_launcher_modes() {
   [[ $output == *"Kept the previous payload $APPS_DIR/Foo.AppImage: it may still be in use"* ]]
 }
 
+# Stalls readlink -e only for a path whose final component is stall-link.
+# OMARCHY_APPIMAGE_READLINK must be absolute. Prints that path.
+stall_readlink() {
+  local dir="$TESTROOT/readlink-bin"
+  mkdir -p "$dir"
+  cat >"$dir/readlink" <<EOF
+#!/bin/bash
+marker='$TESTROOT/readlink-stalled'
+for arg in "\$@"; do
+  case \$arg in
+  *"/stall-link")
+    printf '%s\n' "\$arg" >>"\$marker"
+    sleep 30
+    exit 1
+    ;;
+  esac
+done
+exec /usr/bin/readlink "\$@"
+EOF
+  chmod +x "$dir/readlink"
+  printf '%s\n' "$dir/readlink"
+}
+
+foreign_exec() {
+  printf '%s\n' '[Desktop Entry]' 'Type=Application' 'Name=Foreign' \
+    "Exec=$1" >"$DESKTOP_DIR/foreign.desktop"
+}
+
+assert_shortcut_visible() {
+  ! grep -q '^NoDisplay=' "$DESKTOP_DIR/Foo.desktop"
+  ! grep -q '^X-AppImage-Suppressed=' "$DESKTOP_DIR/Foo.desktop"
+}
+
+@test "remove: a dangling symlink that names the payload keeps the file" {
+  local link
+  install_fixture Foo.AppImage "Foo"
+  link="$APPS_DIR/Foo.AppImage.link"
+  ln -s "$APPS_DIR/missing/Foo.AppImage" "$link"
+  foreign_exec "$link %U"
+  run omarchy-appimage-remove --drop-duplicates
+  [ "$status" -eq 0 ]
+  [ -z "$output" ]
+  assert_shortcut_visible
+  [ -L "$link" ]
+  [ ! -e "$link" ]
+  run omarchy-appimage-remove "Foo"
+  assert_launcher_gone
+  [ -e "$APPS_DIR/Foo.AppImage" ]
+  [ ! -L "$APPS_DIR/Foo.AppImage" ]
+  [ -e "$DESKTOP_DIR/foreign.desktop" ]
+  [ -L "$link" ]
+  [[ $output == *"Kept the previous payload $APPS_DIR/Foo.AppImage: it may still be in use"* ]]
+  [[ $output != *"another launcher still uses it"* ]]
+}
+
+@test "remove: a timed-out resolve keeps the payload and does not hide our shortcut" {
+  local bin link
+  install_fixture Foo.AppImage "Foo"
+  mkdir -p "$HOME/.local/share/foo-app"
+  link="$HOME/.local/share/foo-app/stall-link"
+  ln -s "$APPS_DIR/Foo.AppImage" "$link"
+  foreign_exec "$link %U"
+  bin=$(stall_readlink)
+  rm -f "$TESTROOT/readlink-stalled"
+  run timeout 20 env OMARCHY_APPIMAGE_READLINK="$bin" omarchy-appimage-remove --drop-duplicates
+  [ "$status" -eq 0 ]
+  [ -s "$TESTROOT/readlink-stalled" ]
+  [ -z "$output" ]
+  assert_shortcut_visible
+  rm -f "$TESTROOT/readlink-stalled"
+  run timeout 20 env OMARCHY_APPIMAGE_READLINK="$bin" omarchy-appimage-remove "Foo"
+  [ -s "$TESTROOT/readlink-stalled" ]
+  assert_launcher_gone
+  [ -e "$APPS_DIR/Foo.AppImage" ]
+  [ -L "$link" ]
+  [ "$(readlink "$link")" = "$APPS_DIR/Foo.AppImage" ]
+  [[ $output == *"Kept the previous payload $APPS_DIR/Foo.AppImage: it may still be in use"* ]]
+  [[ $output != *"another launcher still uses it"* ]]
+}
+
+@test "remove: a permission-denied resolve keeps the payload and does not hide our shortcut" {
+  local blocked link
+  install_fixture Foo.AppImage "Foo"
+  mkdir -p "$HOME/.local/share/foo-app"
+  blocked="$HOME/.local/share/foo-blocked"
+  mkdir -p "$blocked"
+  printf 'secret\n' >"$blocked/target"
+  link="$HOME/.local/share/foo-app/appimage"
+  ln -s "$blocked/target" "$link"
+  chmod 000 "$blocked"
+  foreign_exec "$link %U"
+  run omarchy-appimage-remove --drop-duplicates
+  chmod u+rwx "$blocked"
+  [ "$status" -eq 0 ]
+  [ -z "$output" ]
+  assert_shortcut_visible
+  chmod 000 "$blocked"
+  run omarchy-appimage-remove "Foo"
+  chmod u+rwx "$blocked"
+  assert_launcher_gone
+  [ -e "$APPS_DIR/Foo.AppImage" ]
+  [ -L "$link" ]
+  [ "$(readlink "$link")" = "$blocked/target" ]
+  [ "$(cat "$blocked/target")" = "secret" ]
+  [[ $output == *"Kept the previous payload $APPS_DIR/Foo.AppImage: it may still be in use"* ]]
+  [[ $output != *"another launcher still uses it"* ]]
+}
+
+@test "remove: a foreign Exec that cannot be classified keeps the payload" {
+  install_fixture Foo.AppImage "Foo"
+  foreign_exec "/no/such/omarchy-appimage-ref"
+  run omarchy-appimage-remove --drop-duplicates
+  [ "$status" -eq 0 ]
+  [ -z "$output" ]
+  assert_shortcut_visible
+  run omarchy-appimage-remove "Foo"
+  assert_launcher_gone
+  [ -e "$APPS_DIR/Foo.AppImage" ]
+  [[ $output == *"Kept the previous payload $APPS_DIR/Foo.AppImage: it may still be in use"* ]]
+}
+
+@test "remove: deletes the payload when a foreign Exec is a different regular file" {
+  install_fixture Foo.AppImage "Foo"
+  mkdir -p "$HOME/.local/share/foo-app"
+  printf 'other\n' >"$HOME/.local/share/foo-app/other"
+  foreign_exec "$HOME/.local/share/foo-app/other %U"
+  run omarchy-appimage-remove --drop-duplicates
+  [ "$status" -eq 0 ]
+  [ -z "$output" ]
+  assert_shortcut_visible
+  run omarchy-appimage-remove "Foo"
+  assert_launcher_gone
+  [ ! -e "$APPS_DIR/Foo.AppImage" ]
+  [ "$(cat "$HOME/.local/share/foo-app/other")" = "other" ]
+  [[ $output != *"may still be in use"* ]]
+  [[ $output != *"another launcher still uses it"* ]]
+}
+
+@test "remove: deletes the payload when a foreign Exec symlink names a different file" {
+  local link
+  install_fixture Foo.AppImage "Foo"
+  mkdir -p "$HOME/.local/share/foo-app"
+  printf 'other\n' >"$HOME/.local/share/foo-app/other"
+  link="$HOME/.local/share/foo-app/appimage"
+  ln -s "$HOME/.local/share/foo-app/other" "$link"
+  foreign_exec "$link %U"
+  run omarchy-appimage-remove --drop-duplicates
+  [ "$status" -eq 0 ]
+  [ -z "$output" ]
+  assert_shortcut_visible
+  run omarchy-appimage-remove "Foo"
+  assert_launcher_gone
+  [ ! -e "$APPS_DIR/Foo.AppImage" ]
+  [ -L "$link" ]
+  [ "$(cat "$HOME/.local/share/foo-app/other")" = "other" ]
+  [[ $output != *"may still be in use"* ]]
+  [[ $output != *"another launcher still uses it"* ]]
+}
+
+@test "remove: deletes the payload when the only other Exec is a relative path" {
+  install_fixture Foo.AppImage "Foo"
+  foreign_exec "appimage %U"
+  run omarchy-appimage-remove --drop-duplicates
+  [ "$status" -eq 0 ]
+  [ -z "$output" ]
+  assert_shortcut_visible
+  run omarchy-appimage-remove "Foo"
+  assert_launcher_gone
+  [ ! -e "$APPS_DIR/Foo.AppImage" ]
+  [[ $output != *"may still be in use"* ]]
+  [[ $output != *"another launcher still uses it"* ]]
+}
+
 @test "remove: keeps a recorded icon named by another launcher" {
   local icon
   install_fixture Foo.AppImage "Foo"
