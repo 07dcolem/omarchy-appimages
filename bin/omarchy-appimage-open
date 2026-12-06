@@ -870,11 +870,39 @@ cmd_apply() {
   fi
 }
 
+# Seconds before a release. 0 through 10 inclusive. Anything else is 0.4.
+release_wait_seconds() {
+  local raw=${APPIMAGE_RELEASE_WAIT:-0.4}
+  local whole frac stripped
+  [[ $raw =~ ^([0-9]+)(\.[0-9]{1,3})?$ ]] || {
+    printf '%s\n' 0.4
+    return 0
+  }
+  whole=${BASH_REMATCH[1]}
+  frac=${BASH_REMATCH[2]-}
+  stripped=$whole
+  while [[ $stripped == 0* && ${#stripped} -gt 1 ]]; do
+    stripped=${stripped#0}
+  done
+  if ((${#stripped} > 2)); then
+    printf '%s\n' 0.4
+    return 0
+  fi
+  if ((${#stripped} == 2 && 10#$stripped > 10)); then
+    printf '%s\n' 0.4
+    return 0
+  fi
+  if [[ $stripped == 10 && -n $frac && $frac != .0 && $frac != .00 && $frac != .000 ]]; then
+    printf '%s\n' 0.4
+    return 0
+  fi
+  printf '%s\n' "$raw"
+}
+
 cmd_release() {
   local token=$1 wait current
   valid_token "$token" || die "refusing that token"
-  wait=${APPIMAGE_RELEASE_WAIT:-0.4}
-  [[ $wait =~ ^[0-9]+(\.[0-9]{1,3})?$ ]] || wait=0.4
+  wait=$(release_wait_seconds)
   sleep "$wait"
   with_lock
   current=$(read_generation)

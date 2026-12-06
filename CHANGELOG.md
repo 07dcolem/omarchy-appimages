@@ -5,6 +5,17 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## 0.1.32 - 2026-12-06
+
+### Fixed
+
+- The file chooser always uses `/usr/bin/python3`. No test-only program-swap hook remains.
+
+### Changed
+
+- A confirmed extract timeout is clamped to 1–120 seconds (default 120). The association release wait is clamped to 0–10 seconds (default 0.4).
+- Plugin version is 0.1.32.
+
 ## 0.1.31 - 2026-12-06
 
 ### Fixed

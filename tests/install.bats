@@ -519,6 +519,55 @@ teardown() { harness_teardown; }
   [ -f "$DESKTOP_DIR/Foo.desktop" ]
 }
 
+@test "install: an extract deadline above 120 seconds falls back to 120" {
+  make_appimage "$HOME/Downloads/Foo.AppImage" --name "Foo"
+  run env OMARCHY_APPIMAGE_EXTRACT_TIMEOUT=999 \
+    omarchy-appimage-install "$HOME/Downloads/Foo.AppImage"
+  [ "$status" -eq 0 ]
+  [[ $output == *"using 120"* ]]
+  [ -f "$DESKTOP_DIR/Foo.desktop" ]
+}
+
+@test "install: the extract deadline is clamped to 1 through 120 seconds" {
+  local err=$TESTROOT/extract-limit.err
+  source_check_functions "$REPO_ROOT/bin/omarchy-appimage-install"
+
+  unset OMARCHY_APPIMAGE_EXTRACT_TIMEOUT
+  : >"$err"
+  [ "$(extract_limit_seconds 2>"$err")" = "120" ]
+  [ ! -s "$err" ]
+
+  OMARCHY_APPIMAGE_EXTRACT_TIMEOUT=45
+  : >"$err"
+  [ "$(extract_limit_seconds 2>"$err")" = "45" ]
+  [ ! -s "$err" ]
+
+  OMARCHY_APPIMAGE_EXTRACT_TIMEOUT=1
+  [ "$(extract_limit_seconds 2>/dev/null)" = "1" ]
+  OMARCHY_APPIMAGE_EXTRACT_TIMEOUT=120
+  [ "$(extract_limit_seconds 2>/dev/null)" = "120" ]
+
+  OMARCHY_APPIMAGE_EXTRACT_TIMEOUT=0
+  : >"$err"
+  [ "$(extract_limit_seconds 2>"$err")" = "120" ]
+  grep -F 'using 120' "$err"
+
+  OMARCHY_APPIMAGE_EXTRACT_TIMEOUT=nope
+  : >"$err"
+  [ "$(extract_limit_seconds 2>"$err")" = "120" ]
+  grep -F 'using 120' "$err"
+
+  OMARCHY_APPIMAGE_EXTRACT_TIMEOUT=121
+  : >"$err"
+  [ "$(extract_limit_seconds 2>"$err")" = "120" ]
+  grep -F 'using 120' "$err"
+
+  OMARCHY_APPIMAGE_EXTRACT_TIMEOUT=999
+  : >"$err"
+  [ "$(extract_limit_seconds 2>"$err")" = "120" ]
+  grep -F 'using 120' "$err"
+}
+
 @test "install: a startup cancel is recorded before the supervisor pid is published" {
   local src record spawn published restored honored
   src=$(sed -n '/^run_bounded_extract()/,/^}/p' "$REPO_ROOT/bin/omarchy-appimage-install")

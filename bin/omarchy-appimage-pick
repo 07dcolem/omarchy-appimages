@@ -184,28 +184,9 @@ decode_file_uri() {
   printf '%s' "$path"
 }
 
-if (($# > 1)); then
-  die "Could not open the file chooser."
-fi
-
-command -v timeout >/dev/null || die "Could not open the file chooser."
-# OMARCHY_APPIMAGE_PICK_PY is the test double. The panel does not set it.
-if [[ -z ${OMARCHY_APPIMAGE_PICK_PY:-} && ! -x /usr/bin/python3 ]]; then
-  die "Could not open the file chooser. omarchy pkg add python"
-fi
-
-folder=""
-if chosen=$(choose_folder "${1:-}"); then
-  folder=$chosen
-fi
-
-# The helper prints "0" and a file URI, "1" for cancel, or "2" for failure.
-# It stays up until the dialog closes, so the window can be pinned while it waits.
-exec 4< <(
-  if [[ -n ${OMARCHY_APPIMAGE_PICK_PY:-} ]]; then
-    timeout -k 2 -- 180 "$OMARCHY_APPIMAGE_PICK_PY" "$folder"
-  else
-    timeout -k 2 -- 180 /usr/bin/python3 -I - "$folder" <<'PY'
+# Fixed interpreter. Callers do not choose this program.
+run_picker() {
+  /usr/bin/timeout -k 2 -- 180 /usr/bin/python3 -I - "$1" <<'PY'
 import secrets
 import signal
 import sys
@@ -348,24 +329,46 @@ loop.run()
 if not state["done"]:
     raise SystemExit(2)
 PY
+}
+
+main() {
+  local folder="" chosen status_line uri path
+
+  if (($# > 1)); then
+    die "Could not open the file chooser."
   fi
-)
-MON_PID=$!
 
-raise_chooser
+  [[ -x /usr/bin/timeout ]] || die "Could not open the file chooser."
+  [[ -x /usr/bin/python3 ]] || die "Could not open the file chooser. omarchy pkg add python"
 
-if ! IFS= read -r -u 4 status_line; then
-  exit 2
+  if chosen=$(choose_folder "${1:-}"); then
+    folder=$chosen
+  fi
+
+  # The helper prints "0" and a file URI, "1" for cancel, or "2" for failure.
+  # It stays up until the dialog closes, so the window can be pinned while it waits.
+  exec 4< <(run_picker "$folder")
+  MON_PID=$!
+
+  raise_chooser
+
+  if ! IFS= read -r -u 4 status_line; then
+    exit 2
+  fi
+  status_line=${status_line%$'\r'}
+  if [[ $status_line == 1 ]]; then
+    exit 1
+  fi
+  [[ $status_line == 0 ]] || exit 2
+  if ! IFS= read -r -u 4 uri; then
+    exit 2
+  fi
+  uri=${uri%$'\r'}
+  path=$(decode_file_uri "$uri") || die "The file chooser returned a path this plugin will not use."
+  printf '%s\n' "$path"
+  exit 0
+}
+
+if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
+  main "$@"
 fi
-status_line=${status_line%$'\r'}
-if [[ $status_line == 1 ]]; then
-  exit 1
-fi
-[[ $status_line == 0 ]] || exit 2
-if ! IFS= read -r -u 4 uri; then
-  exit 2
-fi
-uri=${uri%$'\r'}
-path=$(decode_file_uri "$uri") || die "The file chooser returned a path this plugin will not use."
-printf '%s\n' "$path"
-exit 0

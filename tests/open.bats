@@ -86,7 +86,7 @@ const named = context.layoutEntry({ layout: { right: ["07dcolem.appimages"] } },
 assert(named === "07dcolem.appimages", "string entry")
 assert(context.openWithPanelEnabled(named) === false, "string entry is off")
 const manifest = JSON.parse(fs.readFileSync(process.argv[3], "utf8"))
-assert(manifest.version === "0.1.31", "version")
+assert(manifest.version === "0.1.32", "version")
 assert(manifest.barWidget.defaults.openWithPanel === false, "default")
 assert(manifest.barWidget.defaults.dropDuplicateLaunchers === false, "duplicates default")
 const duplicate = manifest.barWidget.schema.find((item) => item.key === "dropDuplicateLaunchers")
@@ -106,6 +106,50 @@ JS
   grep -F 'Set AppImage File Association' "$REPO_ROOT/manifest.json"
   sentence='A double-click opens the panel, and the file does not run until Install or Update.'
   grep -F "$sentence" "$REPO_ROOT/README.md"
+}
+
+@test "association: release wait is clamped to 0 through 10 seconds" {
+  local extract=$TESTROOT/release-wait.bash got
+  awk '/^release_wait_seconds\(\)/,/^}/' "$REPO_ROOT/bin/omarchy-appimage-open" >"$extract"
+  [ -s "$extract" ]
+  # shellcheck disable=SC1090
+  source "$extract"
+  wait_is() {
+    APPIMAGE_RELEASE_WAIT=$1
+    got=$(release_wait_seconds)
+    [ "$got" = "$2" ]
+  }
+  wait_is 0 0
+  wait_is 0.4 0.4
+  wait_is 1.25 1.25
+  wait_is 10 10
+  wait_is 10.000 10.000
+  unset APPIMAGE_RELEASE_WAIT
+  [ "$(release_wait_seconds)" = "0.4" ]
+  wait_is 11 0.4
+  wait_is 30 0.4
+  wait_is 10.5 0.4
+  wait_is nope 0.4
+  wait_is -1 0.4
+  wait_is 0.0001 0.4
+
+  write_mimeapps '[Default Applications]' 'application/vnd.appimage=kept.desktop'
+  omarchy-appimage-open --apply tokenwaitclamp1 on
+  local started elapsed
+  started=$(date +%s%N)
+  run timeout 3 env APPIMAGE_RELEASE_WAIT=30 omarchy-appimage-open --release tokenwaitclamp1
+  [ "$status" -eq 0 ]
+  [ "$(mime_default)" = "kept.desktop" ]
+  elapsed=$((($(date +%s%N) - started) / 1000000))
+  ((elapsed < 2500))
+
+  omarchy-appimage-open --apply tokenwaitclamp2 on
+  started=$(date +%s%N)
+  run timeout 5 env APPIMAGE_RELEASE_WAIT=1 omarchy-appimage-open --release tokenwaitclamp2
+  [ "$status" -eq 0 ]
+  [ "$(mime_default)" = "kept.desktop" ]
+  elapsed=$((($(date +%s%N) - started) / 1000000))
+  ((elapsed >= 900 && elapsed < 4000))
 }
 
 @test "association: turning it on sets the MIME default" {

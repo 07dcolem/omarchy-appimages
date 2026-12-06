@@ -1878,6 +1878,21 @@ confirm_url_exec() {
   fi
 }
 
+# Confirmed extract deadline. 1 through 120 seconds. Anything else is 120.
+extract_limit_seconds() {
+  local raw=${OMARCHY_APPIMAGE_EXTRACT_TIMEOUT-}
+  if [[ -z $raw ]]; then
+    printf '%s\n' 120
+    return 0
+  fi
+  if [[ $raw =~ ^[1-9][0-9]{0,2}$ ]] && ((10#$raw <= 120)); then
+    printf '%s\n' "$raw"
+    return 0
+  fi
+  echo "OMARCHY_APPIMAGE_EXTRACT_TIMEOUT must be from 1 to 120 seconds; using 120." >&2
+  printf '%s\n' 120
+}
+
 # --- input ---
 
 REPLACE=false
@@ -2006,14 +2021,7 @@ EXTRACT_PID=""
 # is published first, then on_cancel runs. Not local, so the trap can see it.
 CANCEL_PENDING=0
 # Hard deadline for a confirmed extract. A wedged runtime must not hold Install.
-EXTRACT_LIMIT=120
-if [[ -n ${OMARCHY_APPIMAGE_EXTRACT_TIMEOUT-} ]]; then
-  if [[ ${OMARCHY_APPIMAGE_EXTRACT_TIMEOUT} =~ ^[1-9][0-9]*$ ]]; then
-    EXTRACT_LIMIT=$OMARCHY_APPIMAGE_EXTRACT_TIMEOUT
-  else
-    echo "OMARCHY_APPIMAGE_EXTRACT_TIMEOUT must be a positive number of seconds; using 120." >&2
-  fi
-fi
+EXTRACT_LIMIT=$(extract_limit_seconds)
 
 cleanup() {
   # STAGING is a download or a copy we made. It is never the user's original.

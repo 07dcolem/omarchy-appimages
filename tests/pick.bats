@@ -30,7 +30,17 @@ fi
 exit 0
 STUB
   chmod 755 "$STUB_DIR/pick-py"
-  export OMARCHY_APPIMAGE_PICK_PY="$STUB_DIR/pick-py"
+  # The shipped picker always runs /usr/bin/python3 -I under /usr/bin/timeout.
+  # This wrapper sources that script and overrides run_picker for the suite.
+  cat >"$STUB_DIR/omarchy-appimage-pick" <<EOF
+#!/bin/bash
+source "$REPO_ROOT/bin/omarchy-appimage-pick"
+run_picker() {
+  /usr/bin/timeout -k 2 -- 180 "$STUB_DIR/pick-py" "\$1"
+}
+main "\$@"
+EOF
+  chmod 755 "$STUB_DIR/omarchy-appimage-pick"
   export PATH="$STUB_DIR:$PATH"
   # The developer session is Hyprland. Raising must not touch that compositor.
   unset HYPRLAND_INSTANCE_SIGNATURE
@@ -159,5 +169,6 @@ STUB
   grep -F 'root.removeApp(true)' "$REPO_ROOT/Panel.qml"
   grep -F 'pickProc.running' "$REPO_ROOT/Panel.qml"
   grep -F 'raise_chooser' "$REPO_ROOT/bin/omarchy-appimage-pick"
+  grep -F '/usr/bin/timeout -k 2 -- 180 /usr/bin/python3 -I -' "$REPO_ROOT/bin/omarchy-appimage-pick"
   grep -F 'Removes the desktop entry' "$REPO_ROOT/README.md" || grep -F 'deletes the desktop entry' "$REPO_ROOT/README.md"
 }
