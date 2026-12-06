@@ -5,6 +5,28 @@ load helpers/harness
 setup() { harness_setup; }
 teardown() { harness_teardown; }
 
+# The shipped installer has no switch for a missing tool. This wrapper
+# sources it, overrides the readiness helpers, and calls main.
+run_install_missing() {
+  local miss_python=$1 miss_squash=$2
+  local dir="$TESTROOT/missing-install"
+  shift 2
+  mkdir -p "$dir"
+  {
+    printf '%s\n' '#!/bin/bash'
+    printf 'source %q\n' "$REPO_ROOT/bin/omarchy-appimage-install"
+    if [[ $miss_python == 1 ]]; then
+      printf '%s\n' 'python_ready() { return 1; }'
+    fi
+    if [[ $miss_squash == 1 ]]; then
+      printf '%s\n' 'unsquashfs_ready() { return 1; }'
+    fi
+    printf '%s\n' 'main "$@"'
+  } >"$dir/omarchy-appimage-install"
+  chmod 755 "$dir/omarchy-appimage-install"
+  PATH="$dir:$PATH" run omarchy-appimage-install "$@"
+}
+
 @test "install: local path lands the payload and a valid launcher" {
   make_appimage "$HOME/Downloads/Foo.AppImage" --name "Foo Bar"
   run omarchy-appimage-install "$HOME/Downloads/Foo.AppImage"
@@ -1101,7 +1123,7 @@ inspect_json() {
   chmod -x "$HOME/Downloads/Foo.AppImage"
   before=$(stat -c %a "$HOME/Downloads/Foo.AppImage")
 
-  run env FAKE_NO_PYTHON=1 omarchy-appimage-install --inspect "$HOME/Downloads/Foo.AppImage"
+  run_install_missing 1 0 --inspect "$HOME/Downloads/Foo.AppImage"
   [ "$status" -eq 0 ]
   [ "$(stat -c %a "$HOME/Downloads/Foo.AppImage")" = "$before" ]
   [ ! -s "$APPIMAGE_EXEC_LOG" ]
@@ -1116,7 +1138,7 @@ inspect_json() {
   make_appimage "$HOME/Downloads/Foo.AppImage" --name "Foo" --version "3.0"
   chmod -x "$HOME/Downloads/Foo.AppImage"
 
-  run env FAKE_NO_UNSQUASHFS=1 omarchy-appimage-install --inspect "$HOME/Downloads/Foo.AppImage"
+  run_install_missing 0 1 --inspect "$HOME/Downloads/Foo.AppImage"
   [ "$status" -eq 0 ]
   [ ! -s "$APPIMAGE_EXEC_LOG" ]
 
@@ -1129,7 +1151,7 @@ inspect_json() {
   : >"$APPIMAGE_EXEC_LOG"
   make_appimage "$HOME/Downloads/Foo.AppImage" --name "Foo" --version "3.0"
 
-  run env FAKE_NO_PYTHON=1 FAKE_NO_UNSQUASHFS=1 omarchy-appimage-install --inspect "$HOME/Downloads/Foo.AppImage"
+  run_install_missing 1 1 --inspect "$HOME/Downloads/Foo.AppImage"
   [ "$status" -eq 0 ]
   [ ! -s "$APPIMAGE_EXEC_LOG" ]
 
@@ -1146,7 +1168,7 @@ inspect_json() {
   make_appimage "$HOME/Downloads/Same App.AppImage" --name "Same App" --version "2.0"
   : >"$APPIMAGE_EXEC_LOG"
 
-  run env FAKE_NO_PYTHON=1 omarchy-appimage-install --inspect "$HOME/Downloads/Same App.AppImage"
+  run_install_missing 1 0 --inspect "$HOME/Downloads/Same App.AppImage"
   [ "$status" -eq 0 ]
   [ ! -s "$APPIMAGE_EXEC_LOG" ]
   [ -e "$APPS_DIR/Old.AppImage" ]

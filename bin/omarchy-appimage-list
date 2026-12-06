@@ -18,19 +18,6 @@ APPIMAGE_DIR="$HOME/Applications"
 # Same bound as omarchy-appimage-remove. The scan stops; it does not sort first.
 UNLISTED_MAX=400
 
-# --unlisted prints AppImages in Applications that none of our launchers name.
-# A duplicate-suppressed launcher still has X-AppImage-Payload, so that file
-# stays listed.
-UNLISTED=false
-if [[ $# -gt 0 ]]; then
-  if [[ $# -eq 1 && $1 == --unlisted ]]; then
-    UNLISTED=true
-  else
-    echo "Usage: omarchy-appimage-list [--unlisted]" >&2
-    exit 1
-  fi
-fi
-
 desktop_unescape() {
   local value="$1"
   [[ $value == "\\s"* ]] && value=" ${value#\\s}"
@@ -72,67 +59,11 @@ resolve_icon() {
   [[ -n $found ]] && printf '%s' "$found"
 }
 
-command -v jq >/dev/null || {
-  echo "jq is required" >&2
-  exit 1
-}
-
-rows=$(mktemp)
-trap 'rm -f "$rows"' EXIT
-declare -A LISTED=()
-
-if [[ -d $DESKTOP_DIR ]]; then
-  while IFS= read -r -d '' file; do
-    # A fifo here would block grep with no deadline. Symlinks are not ours.
-    [[ -f $file && ! -L $file ]] || continue
-    grep -q 'omarchy-launch-appimage' "$file" || continue
-    payload=$(desktop_payload_path "$file")
-    [[ -n $payload ]] || continue
-    if [[ $UNLISTED == true ]]; then
-      LISTED["$payload"]=1
-      continue
-    fi
-    name=$(basename "${file%.desktop}")
-    comment=$(desktop_unescape "$(sed -n 's/^Comment=//p' "$file" | head -1)")
-    icon=$(resolve_icon "$file")
-    jq -nc \
-      --arg name "$name" \
-      --arg comment "$comment" \
-      --arg payload "$payload" \
-      --arg desktop "$file" \
-      --arg icon "$icon" \
-      '{name:$name,comment:$comment,payload:$payload,desktop:$desktop,icon:$icon}' >>"$rows"
-  done < <(find -P "$DESKTOP_DIR" -name '*.desktop' -type f -print0 2>/dev/null)
-fi
-
-# Direct children only. Do not open the file: a fifo must not block this scan.
-if [[ $UNLISTED == true && -d $APPIMAGE_DIR && ! -L $APPIMAGE_DIR ]]; then
-  count=0
-  while IFS= read -r -d '' file; do
-    [[ $count -ge $UNLISTED_MAX ]] && break
-    [[ -f $file && ! -L $file ]] || continue
-    base=$(basename -- "$file")
-    plain_appimage_name "$base" || continue
-    [[ -n ${LISTED["$file"]+x} ]] && continue
-    jq -nc \
-      --arg name "${base%.AppImage}" \
-      --arg payload "$file" \
-      '{name:$name,comment:"",payload:$payload,desktop:"",icon:""}' >>"$rows"
-    count=$((count + 1))
-  done < <(find -P "$APPIMAGE_DIR" -mindepth 1 -maxdepth 1 -type f -name '*.AppImage' -print0 2>/dev/null || true)
-fi
-
-if [[ -s $rows ]]; then
-  apps=$(jq -s '.' "$rows")
-else
-  apps='[]'
-fi
-
-# Keep these checks in step with omarchy-appimage-install. A non-empty
-# FAKE_NO_PYTHON or FAKE_NO_UNSQUASHFS is a test switch only.
+# Keep these checks in step with omarchy-appimage-install.
+# python3 on Arch is a symlink; unsquashfs must be a regular file, matching
+# read-appimage-desktop.py.
 python_ready() {
   local real
-  [[ -n ${FAKE_NO_PYTHON-} ]] && return 1
   [[ -x /usr/bin/python3 ]] || return 1
   real=$(readlink -f -- /usr/bin/python3 2>/dev/null) || return 1
   [[ $real == /usr/* && -f $real && ! -L $real && -x $real ]]
@@ -140,24 +71,98 @@ python_ready() {
 
 unsquashfs_ready() {
   local real
-  [[ -n ${FAKE_NO_UNSQUASHFS-} ]] && return 1
   [[ -f /usr/bin/unsquashfs && ! -L /usr/bin/unsquashfs && -x /usr/bin/unsquashfs ]] || return 1
   real=$(readlink -f -- /usr/bin/unsquashfs 2>/dev/null) || return 1
   [[ $real == /usr/* ]]
 }
 
-fuse=true
-python=true
-unsquashfs=true
-if ! ldconfig -p 2>/dev/null | grep -q 'libfuse\.so\.2'; then
-  fuse=false
-fi
-python_ready || python=false
-unsquashfs_ready || unsquashfs=false
+main() {
+  # --unlisted prints AppImages in Applications that none of our launchers name.
+  # A duplicate-suppressed launcher still has X-AppImage-Payload, so that file
+  # stays listed.
+  UNLISTED=false
+  if [[ $# -gt 0 ]]; then
+    if [[ $# -eq 1 && $1 == --unlisted ]]; then
+      UNLISTED=true
+    else
+      echo "Usage: omarchy-appimage-list [--unlisted]" >&2
+      exit 1
+    fi
+  fi
 
-jq -nc \
-  --argjson fuse "$fuse" \
-  --argjson python "$python" \
-  --argjson unsquashfs "$unsquashfs" \
-  --argjson apps "$apps" \
-  '{fuse:$fuse,python:$python,unsquashfs:$unsquashfs,apps:$apps}'
+  command -v jq >/dev/null || {
+    echo "jq is required" >&2
+    exit 1
+  }
+
+  rows=$(mktemp)
+  trap 'rm -f "$rows"' EXIT
+  declare -A LISTED=()
+
+  if [[ -d $DESKTOP_DIR ]]; then
+    while IFS= read -r -d '' file; do
+      # A fifo here would block grep with no deadline. Symlinks are not ours.
+      [[ -f $file && ! -L $file ]] || continue
+      grep -q 'omarchy-launch-appimage' "$file" || continue
+      payload=$(desktop_payload_path "$file")
+      [[ -n $payload ]] || continue
+      if [[ $UNLISTED == true ]]; then
+        LISTED["$payload"]=1
+        continue
+      fi
+      name=$(basename "${file%.desktop}")
+      comment=$(desktop_unescape "$(sed -n 's/^Comment=//p' "$file" | head -1)")
+      icon=$(resolve_icon "$file")
+      jq -nc \
+        --arg name "$name" \
+        --arg comment "$comment" \
+        --arg payload "$payload" \
+        --arg desktop "$file" \
+        --arg icon "$icon" \
+        '{name:$name,comment:$comment,payload:$payload,desktop:$desktop,icon:$icon}' >>"$rows"
+    done < <(find -P "$DESKTOP_DIR" -name '*.desktop' -type f -print0 2>/dev/null)
+  fi
+
+  # Direct children only. Do not open the file: a fifo must not block this scan.
+  if [[ $UNLISTED == true && -d $APPIMAGE_DIR && ! -L $APPIMAGE_DIR ]]; then
+    count=0
+    while IFS= read -r -d '' file; do
+      [[ $count -ge $UNLISTED_MAX ]] && break
+      [[ -f $file && ! -L $file ]] || continue
+      base=$(basename -- "$file")
+      plain_appimage_name "$base" || continue
+      [[ -n ${LISTED["$file"]+x} ]] && continue
+      jq -nc \
+        --arg name "${base%.AppImage}" \
+        --arg payload "$file" \
+        '{name:$name,comment:"",payload:$payload,desktop:"",icon:""}' >>"$rows"
+      count=$((count + 1))
+    done < <(find -P "$APPIMAGE_DIR" -mindepth 1 -maxdepth 1 -type f -name '*.AppImage' -print0 2>/dev/null || true)
+  fi
+
+  if [[ -s $rows ]]; then
+    apps=$(jq -s '.' "$rows")
+  else
+    apps='[]'
+  fi
+
+  fuse=true
+  python=true
+  unsquashfs=true
+  if ! ldconfig -p 2>/dev/null | grep -q 'libfuse\.so\.2'; then
+    fuse=false
+  fi
+  python_ready || python=false
+  unsquashfs_ready || unsquashfs=false
+
+  jq -nc \
+    --argjson fuse "$fuse" \
+    --argjson python "$python" \
+    --argjson unsquashfs "$unsquashfs" \
+    --argjson apps "$apps" \
+    '{fuse:$fuse,python:$python,unsquashfs:$unsquashfs,apps:$apps}'
+}
+
+if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
+  main "$@"
+fi

@@ -1225,13 +1225,11 @@ print_inspect() {
     '{ok:true,source:$source,name:$name,version:$version,versionSource:$versionSource,target:$target,oldVersion:$oldVersion,oldVersionSource:$oldVersionSource,oldPayload:$oldPayload,existing:$existing,sameFile:$sameFile,payloadConflict:$payloadConflict,warning:$warning}'
 }
 
-# Preview tools. A non-empty FAKE_NO_PYTHON or FAKE_NO_UNSQUASHFS is a test
-# switch: it reports that program missing and cannot select a different one.
-# python3 on Arch is a symlink; unsquashfs must be a regular file, matching
-# read-appimage-desktop.py. Keep these checks in step with omarchy-appimage-list.
+# Preview tools. python3 on Arch is a symlink; unsquashfs must be a regular
+# file, matching read-appimage-desktop.py. Keep these checks in step with
+# omarchy-appimage-list.
 python_ready() {
   local real
-  [[ -n ${FAKE_NO_PYTHON-} ]] && return 1
   [[ -x /usr/bin/python3 ]] || return 1
   real=$(readlink -f -- /usr/bin/python3 2>/dev/null) || return 1
   [[ $real == /usr/* && -f $real && ! -L $real && -x $real ]]
@@ -1239,7 +1237,6 @@ python_ready() {
 
 unsquashfs_ready() {
   local real
-  [[ -n ${FAKE_NO_UNSQUASHFS-} ]] && return 1
   [[ -f /usr/bin/unsquashfs && ! -L /usr/bin/unsquashfs && -x /usr/bin/unsquashfs ]] || return 1
   real=$(readlink -f -- /usr/bin/unsquashfs 2>/dev/null) || return 1
   [[ $real == /usr/* ]]
@@ -1892,6 +1889,18 @@ extract_limit_seconds() {
   echo "OMARCHY_APPIMAGE_EXTRACT_TIMEOUT must be from 1 to 120 seconds; using 120." >&2
   printf '%s\n' 120
 }
+
+# Direct execution falls through into the body below. A test sources this
+# file, overrides python_ready or unsquashfs_ready, and calls main. main runs
+# that same body. The body stays outside the function so column-0 markers
+# such as ARGS=() and run_bounded_extract() stay put.
+main() {
+  eval "$(awk 'f { print } /^# --- input ---$/ { f = 1 }' "${BASH_SOURCE[0]}")"
+}
+
+if [[ ${BASH_SOURCE[0]} != "$0" ]]; then
+  return 0
+fi
 
 # --- input ---
 

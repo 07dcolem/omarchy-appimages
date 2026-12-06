@@ -163,8 +163,9 @@ Matches `/usr/share/omarchy/bin`.
   `--appimage-extract` by materialising a `squashfs-root/`. Type-2 fixtures also
   append a gzip squashfs so `--inspect` can read the desktop entry without
   executing the stub. `mksquashfs` and `unsquashfs` come from `squashfs-tools`.
-  `FAKE_NO_PYTHON=1` and `FAKE_NO_UNSQUASHFS=1` make the preview report those
-  packages missing. They do not select another program.
+  Tests that report python or unsquashfs missing source the list or install
+  script and override `python_ready` or `unsquashfs_ready` in a test-only
+  wrapper, then call `main`. That override does not select another program.
 
 ## Manual verification
 

@@ -5,6 +5,28 @@ load helpers/harness
 setup() { harness_setup; }
 teardown() { harness_teardown; }
 
+# The shipped list script has no switch for a missing tool. This wrapper
+# sources it, overrides the readiness helpers, and calls main.
+run_list_missing() {
+  local miss_python=$1 miss_squash=$2
+  local dir="$TESTROOT/missing-list"
+  shift 2
+  mkdir -p "$dir"
+  {
+    printf '%s\n' '#!/bin/bash'
+    printf 'source %q\n' "$REPO_ROOT/bin/omarchy-appimage-list"
+    if [[ $miss_python == 1 ]]; then
+      printf '%s\n' 'python_ready() { return 1; }'
+    fi
+    if [[ $miss_squash == 1 ]]; then
+      printf '%s\n' 'unsquashfs_ready() { return 1; }'
+    fi
+    printf '%s\n' 'main "$@"'
+  } >"$dir/omarchy-appimage-list"
+  chmod 755 "$dir/omarchy-appimage-list"
+  PATH="$dir:$PATH" run omarchy-appimage-list "$@"
+}
+
 @test "list: prints installers only, as JSON, and ignores other launchers" {
   make_appimage "$HOME/Downloads/Foo.AppImage" --name "Foo Bar" --comment "A fixture"
   omarchy-appimage-install "$HOME/Downloads/Foo.AppImage" >/dev/null
@@ -41,17 +63,25 @@ DESK
 }
 
 @test "list: reports python missing without hiding unsquashfs" {
-  FAKE_NO_PYTHON=1 run omarchy-appimage-list
+  run_list_missing 1 0
   [ "$status" -eq 0 ]
   [[ $output == *'"python":false'* ]]
   [[ $output == *'"unsquashfs":true'* ]]
 }
 
 @test "list: reports unsquashfs missing without hiding python" {
-  FAKE_NO_UNSQUASHFS=1 run omarchy-appimage-list
+  run_list_missing 0 1
   [ "$status" -eq 0 ]
   [[ $output == *'"unsquashfs":false'* ]]
   [[ $output == *'"python":true'* ]]
+}
+
+@test "list: shipped scripts have no preview test switch" {
+  local script
+  for script in "$REPO_ROOT"/bin/*; do
+    ! grep -q 'FAKE_NO_PYTHON' "$script"
+    ! grep -q 'FAKE_NO_UNSQUASHFS' "$script"
+  done
 }
 
 @test "list: --unlisted includes an orphan and skips listed, hidden, and non-regular names" {
